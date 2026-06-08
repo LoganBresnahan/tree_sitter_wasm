@@ -13,28 +13,35 @@ data.
 It returns **capture spans** — `{byte_start, byte_end, capture_name}` — which is
 the engine↔theme contract (the caller maps capture names to colors).
 
+Two steps: compile a grammar once into a reusable handle, then highlight many
+times against it.
+
 ```elixir
 wasm = File.read!("tree-sitter-json.wasm")   # `tree-sitter build --wasm`
 scm  = File.read!("highlights.scm")          # the grammar's query
-TreeSitterWasm.highlight(wasm, "json", scm, ~s({"n": 42}))
+
+{:ok, g} = TreeSitterWasm.load_grammar(wasm, "json", scm)
+TreeSitterWasm.highlight(g, ~s({"n": 42}))
 #=> {:ok, [{1, 4, "string.special.key"}, {1, 4, "string"}, {7, 9, "number"}]}
 
-TreeSitterWasm.highlight("garbage", "json", scm, src)
+TreeSitterWasm.highlight(g, huge_input, 50)    # bound the parse to 50 ms
+#=> {:error, :timeout}
+
+TreeSitterWasm.load_grammar("garbage", "json", scm)
 #=> {:error, "load_language(json): WasmError { kind: Parse, ... }"}   # no crash
 ```
 
 ## Status
 
-Early — extracted from a load-path spike. Proven: portable grammar load
-(`WasmStore::load_language`), parse, and capture-span extraction via
-`Query`/`QueryCursor`, all on the BEAM. The NIF runs on a dirty CPU scheduler
-and returns an `{:error, reason}` tuple for any failure rather than crashing the
-VM.
+Early — extracted from a load-path spike. The compiled grammar (parser + wasm
+store + query) is cached in a `ResourceArc`, so only `highlight/2,3` runs per
+call; it executes on a dirty CPU scheduler, bounds the parse with a wall-clock
+deadline (`{:error, :timeout}`), and returns an `{:error, reason}` tuple for any
+failure rather than crashing the VM. Concurrent `highlight` calls on one grammar
+serialize on a mutex (cache one handle per language).
 
-**Not yet done (planned):** cache the `Engine`/`Store`/`Parser` in a
-`ResourceArc` (currently rebuilt per call); a parse **deadline** →
-`{:error, :timeout}`; incremental reparse via a persistent `Tree`; precompiled
-distribution via `rustler_precompiled`.
+**Not yet done (planned):** incremental reparse via a persistent `Tree` (edits
+re-use the prior tree); precompiled distribution via `rustler_precompiled`.
 
 ## Requirements
 
