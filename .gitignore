@@ -1,0 +1,9 @@
+/_build/
+/deps/
+/native/*/target/
+# compiled NIF — rebuilt by `mix compile` (and shipped via rustler_precompiled later)
+/priv/native/
+erl_crash.dump
+*.ez
+*.beam
+/.elixir_ls/

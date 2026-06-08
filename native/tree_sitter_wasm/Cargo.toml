@@ -1,0 +1,17 @@
+[package]
+name = "tree_sitter_wasm"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "tree_sitter_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "0.38"
+# `wasm` feature embeds wasmtime (via wasmtime-c-api) so the native runtime can
+# load portable grammar.wasm at runtime. Pin to the same 0.26.x as the CLI that
+# builds the grammars (ABI must match).
+tree-sitter = { version = "=0.26.9", features = ["wasm"] }
+streaming-iterator = "0.1"
