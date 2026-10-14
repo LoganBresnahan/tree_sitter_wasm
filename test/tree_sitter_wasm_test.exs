@@ -55,6 +55,18 @@ defmodule TreeSitterWasmTest do
     assert {:error, :timeout} = TreeSitterWasm.highlight(grammar!(), big, 0)
   end
 
+  test "a grammar stays correct after a cancelled parse (the cached parser is reset)" do
+    # Regression: a cancelled parse leaves the cached parser halted mid-document;
+    # without a reset the *next* parse on the same handle resumes and corrupts.
+    g = grammar!()
+    big = "[" <> Enum.map_join(1..200_000, ",", fn _ -> "0" end) <> "]"
+    assert {:error, :timeout} = TreeSitterWasm.highlight(g, big, 0)
+
+    assert {:ok, spans} = TreeSitterWasm.highlight(g, @src)
+    assert length(spans) == 12
+    assert Enum.all?(spans, fn {s, e, _c} -> s < e end)
+  end
+
   test "load_grammar rejects non-grammar bytes with an error tuple, never crashing" do
     assert {:error, msg} = TreeSitterWasm.load_grammar("not a wasm module", "json", @scm)
     assert is_binary(msg)

@@ -129,8 +129,18 @@ fn run(grammar: &Grammar, src: &str, timeout_ms: u64) -> Result<Vec<(usize, usiz
         Some(opts),
     ) {
         Some(tree) => tree,
-        None if Instant::now() >= deadline => return Err(HlError::Timeout),
-        None => return Err(HlError::Msg("parse returned None".into())),
+        None => {
+            // A cancelled (or otherwise incomplete) parse leaves this cached
+            // parser halted mid-document; the next call would resume it and
+            // corrupt the result. Reset so the next highlight starts fresh.
+            let timed_out = Instant::now() >= deadline;
+            parser.reset();
+            return if timed_out {
+                Err(HlError::Timeout)
+            } else {
+                Err(HlError::Msg("parse returned None".into()))
+            };
+        }
     };
 
     let names = query.capture_names();
