@@ -20,3 +20,8 @@ tree-sitter = { version = "=0.26.9", features = ["wasm"] }
 # makes this one crate; the version must stay the one tree-sitter pins.
 wasmtime = { version = "=36.0.10", default-features = false, features = ["cache"] }
 streaming-iterator = "0.1"
+
+# Rustler builds the NIF with this profile. Stripped, it is 14.5 MB instead of 18.7 MB; a panic
+# still reaches Elixir as an error, only without symbol names in its backtrace.
+[profile.release]
+strip = true
