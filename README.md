@@ -53,4 +53,5 @@ re-use the prior tree); precompiled distribution via `rustler_precompiled`.
 
 ## License
 
-MIT
+[Apache-2.0](LICENSE). The test fixtures (a tree-sitter-json grammar and its query)
+keep their MIT licence; see [NOTICE](NOTICE).

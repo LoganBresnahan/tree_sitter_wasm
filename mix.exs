@@ -9,12 +9,21 @@ defmodule TreeSitterWasm.MixProject do
       app: :tree_sitter_wasm,
       version: "0.0.0",
       elixir: "~> 1.17",
+      description: "A tree-sitter highlighter NIF that loads portable grammar .wasm at runtime.",
+      package: package(),
       deps: deps()
     ]
   end
 
   def application do
     [extra_applications: [:logger]]
+  end
+
+  defp package do
+    [
+      licenses: ["Apache-2.0"],
+      links: %{"GitHub" => "https://github.com/LoganBresnahan/tree_sitter_wasm"}
+    ]
   end
 
   defp deps do
