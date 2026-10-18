@@ -73,6 +73,52 @@ defmodule TreeSitterWasmTest do
     assert msg =~ "load_language"
   end
 
+  describe "the compile cache (:cache_dir)" do
+    setup do
+      dir = Path.join(System.tmp_dir!(), "tsw_cache_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf(dir) end)
+      %{dir: dir}
+    end
+
+    test "keeps the compiled grammar on disk, and a cached load highlights the same", %{dir: dir} do
+      assert {:ok, g} = TreeSitterWasm.load_grammar(@wasm, "json", @scm, cache_dir: dir)
+      {:ok, spans} = TreeSitterWasm.highlight(g, @src)
+      assert spans == elem(TreeSitterWasm.highlight(grammar!(), @src), 1)
+
+      # The cache writes in the background.
+      modules = Path.join(dir, "modules")
+
+      assert Enum.any?(1..50, fn _ ->
+               Process.sleep(20)
+               Path.wildcard(Path.join(modules, "*/*")) != []
+             end)
+
+      assert {:ok, again} = TreeSitterWasm.load_grammar(@wasm, "json", @scm, cache_dir: dir)
+      assert TreeSitterWasm.highlight(again, @src) == {:ok, spans}
+
+      # An entry wasmtime can't load (another version's, or damaged) is compiled again, not run.
+      for file <- Path.wildcard(Path.join(modules, "*/*")), Path.extname(file) != ".stats",
+          do: File.write!(file, "not a compiled module")
+
+      assert {:ok, fresh} = TreeSitterWasm.load_grammar(@wasm, "json", @scm, cache_dir: dir)
+      assert TreeSitterWasm.highlight(fresh, @src) == {:ok, spans}
+    end
+
+    test "a directory it can't use means no cache, not an error", %{dir: dir} do
+      File.write!(dir, "a file, not a directory")
+      assert {:ok, g} = TreeSitterWasm.load_grammar(@wasm, "json", @scm, cache_dir: dir)
+      assert {:ok, [_ | _]} = TreeSitterWasm.highlight(g, @src)
+
+      under_a_file = Path.join(dir, "cache")
+      assert {:ok, _} = TreeSitterWasm.load_grammar(@wasm, "json", @scm, cache_dir: under_a_file)
+    end
+
+    test "a bad grammar is still an error with a cache", %{dir: dir} do
+      assert {:error, msg} = TreeSitterWasm.load_grammar("not wasm", "json", @scm, cache_dir: dir)
+      assert msg =~ "load_language"
+    end
+  end
+
   test "load_grammar reports a bad highlights query as an error, not a crash" do
     assert {:error, msg} = TreeSitterWasm.load_grammar(@wasm, "json", "(this is not valid scm")
     assert is_binary(msg)

@@ -14,8 +14,10 @@
 //! `highlight` runs on a dirty CPU scheduler and bounds the parse with a wall
 //! clock deadline (a runaway/pathological input can't pin a scheduler forever).
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustler::{Binary, Encoder, Env, ResourceArc, Term};
@@ -23,6 +25,7 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{
     wasmtime::Engine, Language, ParseOptions, ParseState, Parser, Query, QueryCursor, WasmStore,
 };
+use wasmtime::{Cache, CacheConfig, Config};
 
 mod atoms {
     rustler::atoms! { ok, error, timeout }
@@ -53,16 +56,57 @@ enum HlError {
     Msg(String),
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
-fn load_grammar<'a>(env: Env<'a>, grammar: Binary<'a>, name: String, scm: String) -> Term<'a> {
-    match build(grammar.as_slice(), &name, &scm) {
+/// `cache_dir` (an absolute path, or `""` for none) keeps compiled grammars on disk, so a later
+/// load of the same `.wasm` skips compiling it.
+#[rustler::nif(schedule = "DirtyCpu", name = "load_grammar_nif")]
+fn load_grammar<'a>(
+    env: Env<'a>,
+    grammar: Binary<'a>,
+    name: String,
+    scm: String,
+    cache_dir: String,
+) -> Term<'a> {
+    match build(grammar.as_slice(), &name, &scm, &cache_dir) {
         Ok(g) => (atoms::ok(), ResourceArc::new(g)).encode(env),
         Err(e) => (atoms::error(), e).encode(env),
     }
 }
 
-fn build(grammar: &[u8], name: &str, scm: &str) -> Result<Grammar, String> {
-    let engine = Engine::default();
+/// One engine per cache directory (and one with none), made on first use and shared by every
+/// grammar after: an engine is thread-safe, and a cache starts a worker thread of its own.
+///
+/// A directory that can't be used (not absolute, not creatable) gets an engine with no cache,
+/// never an error. The cache keys each module on wasmtime's version and the compiler's settings
+/// (`Config::module_version`, the default), and checks the version again when loading one, so
+/// another wasmtime never runs a stale artifact: it misses and compiles.
+fn engine(cache_dir: &str) -> Engine {
+    static ENGINES: OnceLock<Mutex<HashMap<String, Engine>>> = OnceLock::new();
+    let engines = ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut engines = engines
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    engines
+        .entry(cache_dir.to_string())
+        .or_insert_with(|| cached_engine(cache_dir).unwrap_or_else(Engine::default))
+        .clone()
+}
+
+fn cached_engine(cache_dir: &str) -> Option<Engine> {
+    if cache_dir.is_empty() {
+        return None;
+    }
+
+    let mut cache_config = CacheConfig::new();
+    cache_config.with_directory(PathBuf::from(cache_dir));
+    let cache = Cache::new(cache_config).ok()?;
+    let mut config = Config::new();
+    config.cache(Some(cache));
+    Engine::new(&config).ok()
+}
+
+fn build(grammar: &[u8], name: &str, scm: &str, cache_dir: &str) -> Result<Grammar, String> {
+    let engine = engine(cache_dir);
     let mut store = WasmStore::new(&engine).map_err(|e| format!("wasm_store: {e:?}"))?;
     let language = store
         .load_language(name, grammar)
@@ -101,7 +145,11 @@ fn highlight<'a>(
     }
 }
 
-fn run(grammar: &Grammar, src: &str, timeout_ms: u64) -> Result<Vec<(usize, usize, String)>, HlError> {
+fn run(
+    grammar: &Grammar,
+    src: &str,
+    timeout_ms: u64,
+) -> Result<Vec<(usize, usize, String)>, HlError> {
     let mut inner = grammar
         .inner
         .lock()
@@ -113,14 +161,13 @@ fn run(grammar: &Grammar, src: &str, timeout_ms: u64) -> Result<Vec<(usize, usiz
 
     // Bound the parse: cancel once the wall clock passes the deadline.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut on_progress =
-        |_s: &ParseState| -> ControlFlow<()> {
-            if Instant::now() >= deadline {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        };
+    let mut on_progress = |_s: &ParseState| -> ControlFlow<()> {
+        if Instant::now() >= deadline {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
     let opts = ParseOptions::new().progress_callback(&mut on_progress);
 
     let tree = match parser.parse_with_options(

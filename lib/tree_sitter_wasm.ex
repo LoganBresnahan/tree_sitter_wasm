@@ -34,11 +34,29 @@ defmodule TreeSitterWasm do
   * `grammar_name` — the language name (resolves the `tree_sitter_<name>` export)
   * `highlights_scm` — the grammar's `highlights.scm` query
 
+  Options:
+
+  * `:cache_dir` — a directory where wasmtime keeps compiled grammars, so the next load of the
+    same `.wasm` (in this VM or a later one) skips compiling it: for a 1.4 MB grammar, about
+    150 ms becomes a few. A directory that can't be created or used means no cache, never an
+    error. Entries are keyed on wasmtime's version, so an upgraded NIF compiles afresh.
+
   Returns `{:ok, grammar}` or `{:error, reason}` (a human-readable string;
   malformed bytes are rejected, never crash the VM).
   """
-  @spec load_grammar(binary(), String.t(), String.t()) :: {:ok, grammar()} | {:error, String.t()}
-  def load_grammar(_grammar_wasm, _grammar_name, _highlights_scm),
+  @spec load_grammar(binary(), String.t(), String.t(), keyword()) ::
+          {:ok, grammar()} | {:error, String.t()}
+  def load_grammar(grammar_wasm, grammar_name, highlights_scm, opts \\ []) do
+    cache_dir =
+      case Keyword.get(opts, :cache_dir) do
+        nil -> ""
+        dir -> Path.expand(dir)
+      end
+
+    load_grammar_nif(grammar_wasm, grammar_name, highlights_scm, cache_dir)
+  end
+
+  defp load_grammar_nif(_grammar_wasm, _grammar_name, _highlights_scm, _cache_dir),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """

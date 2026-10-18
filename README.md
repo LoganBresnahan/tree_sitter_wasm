@@ -40,6 +40,16 @@ deadline (`{:error, :timeout}`), and returns an `{:error, reason}` tuple for any
 failure rather than crashing the VM. Concurrent `highlight` calls on one grammar
 serialize on a mutex (cache one handle per language).
 
+**The compile cache.** `load_grammar(wasm, name, scm, cache_dir: dir)` keeps
+wasmtime's compiled code for each grammar in `dir`, so the next load of the same
+`.wasm`, in this VM or a later one, skips compiling it. Measured on 8 cores:
+loading tree-sitter-elixir's 1.4 MB `parser.wasm` takes about 145 ms to compile
+and 5 ms from the cache, and JSON's 6 KB grammar 9 ms and 0.4 ms. What's left of
+Elixir's load (about 67 ms) is compiling its `highlights.scm` query, which the
+cache doesn't cover. Entries are keyed on wasmtime's version and compiler
+settings, so an upgraded NIF compiles afresh; an entry that won't load is
+compiled again; a directory that can't be used means no cache, never an error.
+
 **Not yet done (planned):** incremental reparse via a persistent `Tree` (edits
 re-use the prior tree); precompiled distribution via `rustler_precompiled`.
 
