@@ -1,30 +1,45 @@
 defmodule TreeSitterWasm do
   @moduledoc """
-  ARCH-1 tree-sitter highlighter NIF (ADR-0021 §7 / ADR-0023).
+  tree-sitter for the BEAM, with grammars loaded at run time (geex's ADR-0021 §7, ADR-0023 and
+  ADR-0059).
 
-  Loads a *portable* grammar `.wasm` (built by `tree-sitter build --wasm`,
-  wasi-sdk) into the **native** tree-sitter runtime — the `tree-sitter` crate's
-  `wasm` feature embeds `wasmtime` — and returns capture spans. Those spans
-  (`{byte_start, byte_end, capture_name}`) ARE geex's `Highlight` contract.
+  Loads a *portable* grammar `.wasm` (built by `tree-sitter build --wasm`, wasi-sdk) into the
+  **native** tree-sitter runtime (the `tree-sitter` crate's `wasm` feature embeds `wasmtime`),
+  parses a text with it, and returns the captures of the grammar's query as spans,
+  `{byte_start, byte_end, capture_name}`.
 
-  Two steps so the expensive work (compiling the grammar wasm + the query) is
-  done once and cached as an opaque grammar handle:
+      {:ok, grammar} = TreeSitterWasm.load_grammar(wasm_bytes, "json", scm)
+      {:ok, tree} = TreeSitterWasm.parse(grammar, text)
+      {:ok, spans} = TreeSitterWasm.spans(tree, [{from, to}])
 
-      {:ok, g} = TreeSitterWasm.load_grammar(wasm_bytes, "json", scm)
-      {:ok, spans} = TreeSitterWasm.highlight(g, source)
+      # after an edit, only what changed is parsed again
+      {:ok, tree} = TreeSitterWasm.parse(grammar, new_text, after: tree)
 
-  `highlight/3` runs on a dirty CPU scheduler and bounds the parse with a wall
-  clock deadline so a pathological input can't pin a scheduler forever.
+  A grammar, a query and a tree are references: compiled or parsed once, never changed after,
+  and good in any process, any number at a time. The memory goes when the last reference does.
+
+  Every parse and query has a deadline, so no input can hold a scheduler for ever. A small one is
+  tried on a normal scheduler, for up to a millisecond; one that is big or needs longer runs on
+  a dirty one.
   """
   use Rustler, otp_app: :tree_sitter_wasm, crate: "tree_sitter_wasm"
 
-  @typedoc "An opaque, reusable compiled-grammar handle (a NIF resource)."
+  @typedoc "A compiled grammar and its query."
   @type grammar :: reference()
 
-  @typedoc "A highlight capture span: `{byte_start, byte_end, capture_name}`."
+  @typedoc "A query of your own over a grammar (`load_query/2`)."
+  @type query :: reference()
+
+  @typedoc "A text and its syntax tree (`parse/3`)."
+  @type tree :: reference()
+
+  @typedoc "A capture: `{byte_start, byte_end, capture_name}`."
   @type span :: {non_neg_integer(), non_neg_integer(), String.t()}
 
-  # Default parse deadline. Generous — it only guards against pathological input.
+  @typedoc "Bytes of a text, `{from, to}`, without the one at `to`."
+  @type range :: {non_neg_integer(), non_neg_integer()}
+
+  # The default deadline. Generous: it only guards against pathological input.
   @default_timeout_ms 5_000
 
   @doc """
@@ -56,21 +71,118 @@ defmodule TreeSitterWasm do
     load_grammar_nif(grammar_wasm, grammar_name, highlights_scm, cache_dir)
   end
 
+  @doc """
+  Compile a query of your own for `grammar`, for `matches/4`: besides the one the grammar was
+  loaded with, which is what `spans/3` asks.
+  """
+  @spec load_query(grammar(), String.t()) :: {:ok, query()} | {:error, String.t()}
+  def load_query(grammar, scm), do: load_query_nif(grammar, scm)
+
+  @doc """
+  Parse `source` into a tree. The tree keeps its own copy of the text.
+
+  Options:
+
+  * `:after` — a tree of an earlier version of this text. What changed since is found by
+    comparing the two texts, and the rest of the tree is used again, so after an edit the parse
+    costs about what changed (some grammars let less be used again: their own ambiguity). A tree
+    by another grammar is left aside. Where the text has a syntax error the two ways can, now
+    and then, disagree about what is around it; a parse without `:after` is the same each time.
+  * `:ranges` — the bytes to read, in order and none overlapping, as if the rest weren't there:
+    for one language's parts of a text in another. Every span keeps its place in `source`.
+  * `:timeout_ms` — the deadline (#{@default_timeout_ms}), the wait for the grammar's parser
+    included: a grammar parses one text at a time.
+
+  Returns `{:ok, tree}`, `{:error, :timeout}`, or `{:error, message}`.
+  """
+  @spec parse(grammar(), binary(), keyword()) ::
+          {:ok, tree()} | {:error, :timeout | String.t()}
+  def parse(grammar, source, opts \\ []) when is_binary(source) do
+    last = Keyword.get(opts, :after)
+    ranges = Keyword.get(opts, :ranges)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    with {:error, :timeout} <- parse_quick(grammar, source, last, ranges, timeout_ms),
+         do: parse_dirty(grammar, source, last, ranges, timeout_ms)
+  end
+
+  @doc """
+  The captures of the grammar's query over the bytes `ranges` (in order, none overlapping), or
+  over the whole text (`:all`).
+
+  They come in the order they start, those of an earlier pattern first where two start together.
+  They are exactly those of the whole text that overlap the ranges, so a screen's worth costs
+  the screen, whatever the file's size. One of no bytes is left out.
+
+  Returns `{:ok, spans}`, or `{:error, :timeout}` past `timeout_ms`.
+  """
+  @spec spans(tree(), [range()] | :all, non_neg_integer()) ::
+          {:ok, [span()]} | {:error, :timeout}
+  def spans(tree, ranges \\ :all, timeout_ms \\ @default_timeout_ms) do
+    ranges = if ranges != :all, do: ranges
+
+    with {:error, :timeout} <- spans_quick(tree, ranges, timeout_ms),
+         do: spans_dirty(tree, ranges, timeout_ms)
+  end
+
+  @doc """
+  The matches of `query` that touch the bytes `ranges` (as `spans/3` takes them), each whole: the
+  list of all its captures, those outside the ranges too. One that touches two ranges is there
+  for each.
+
+  Returns `{:ok, matches}`, `{:error, :timeout}`, or `{:error, message}` for a query of another
+  grammar than the tree's.
+  """
+  @spec matches(tree(), query(), [range()] | :all, non_neg_integer()) ::
+          {:ok, [[span()]]} | {:error, :timeout | String.t()}
+  def matches(tree, query, ranges \\ :all, timeout_ms \\ @default_timeout_ms) do
+    ranges = if ranges != :all, do: ranges
+
+    with {:error, :timeout} <- matches_quick(tree, query, ranges, timeout_ms),
+         do: matches_dirty(tree, query, ranges, timeout_ms)
+  end
+
+  @doc """
+  How much parsing made the tree: how often the parser asked whether to go on, which it does
+  every hundred steps. It is the same for the same parse whatever else the machine does, so a
+  test can hold a parse to it.
+  """
+  @spec work(tree()) :: non_neg_integer()
+  def work(_tree), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Whether the tree has a syntax error in it."
+  @spec error?(tree()) :: boolean()
+  def error?(tree), do: error_nif(tree)
+
+  @doc """
+  Highlight `source` from nothing, keeping no tree: `parse/3`, then `spans/3` of all of it, each
+  within `timeout_ms` milliseconds.
+
+  Returns `{:ok, [span]}`, `{:error, :timeout}`, or `{:error, message}`.
+  """
+  @spec highlight(grammar(), binary(), non_neg_integer()) ::
+          {:ok, [span()]} | {:error, :timeout | String.t()}
+  def highlight(grammar, source, timeout_ms \\ @default_timeout_ms) do
+    with {:ok, tree} <- parse(grammar, source, timeout_ms: timeout_ms),
+         do: spans(tree, :all, timeout_ms)
+  end
+
+  ## The NIF (`native/tree_sitter_wasm`)
+
   defp load_grammar_nif(_grammar_wasm, _grammar_name, _highlights_scm, _cache_dir),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc """
-  Highlight `source` with a compiled `grammar`, bounding the parse to
-  `timeout_ms` milliseconds.
+  defp load_query_nif(_grammar, _scm), do: :erlang.nif_error(:nif_not_loaded)
+  defp error_nif(_tree), do: :erlang.nif_error(:nif_not_loaded)
 
-  Returns `{:ok, [span]}`, `{:error, :timeout}` if the parse exceeded the
-  deadline, or `{:error, message}` for any other failure.
-  """
-  @spec highlight(grammar(), String.t(), non_neg_integer()) ::
-          {:ok, [span()]} | {:error, :timeout | String.t()}
-  def highlight(_grammar, _source, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  defp parse_quick(_grammar, _source, _last, _ranges, _timeout_ms),
+    do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "Highlight with the default parse deadline (#{@default_timeout_ms} ms)."
-  @spec highlight(grammar(), String.t()) :: {:ok, [span()]} | {:error, :timeout | String.t()}
-  def highlight(grammar, source), do: highlight(grammar, source, @default_timeout_ms)
+  defp parse_dirty(_grammar, _source, _last, _ranges, _timeout_ms),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  defp spans_quick(_tree, _ranges, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  defp spans_dirty(_tree, _ranges, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  defp matches_quick(_tree, _query, _ranges, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  defp matches_dirty(_tree, _query, _ranges, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
 end

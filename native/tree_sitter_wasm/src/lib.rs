@@ -1,59 +1,88 @@
-//! ARCH-1 tree-sitter highlighter NIF (ADR-0021 §7 / ADR-0023 point 8).
+//! A tree-sitter NIF (geex's ADR-0021 §7, ADR-0023 point 8 and ADR-0059).
 //!
-//! A portable grammar `.wasm` (wasi-sdk) is loaded into the native tree-sitter
-//! runtime (embedded wasmtime) via `WasmStore::load_language`, then queried with
-//! `highlights.scm` to yield capture spans `{byte_start, byte_end, capture}` —
-//! geex's `Highlight` contract.
+//! A portable grammar `.wasm` (wasi-sdk) is loaded into the native tree-sitter runtime (embedded
+//! wasmtime) via `WasmStore::load_language`. A text is parsed into a tree, which is kept and never
+//! changed, and the grammar's `highlights.scm` is asked about the bytes the caller shows, giving
+//! capture spans `{byte_start, byte_end, capture}`.
 //!
-//! Two-step API so the expensive work (compiling the grammar wasm + the query)
-//! happens **once** and is cached in a `ResourceArc`:
+//! - `grammar.rs`: a compiled grammar, the expensive step, done once (a `ResourceArc`);
+//! - `parse.rs`: a text's tree, from nothing or from the last version's;
+//! - `query.rs`: the spans and matches over some bytes of it.
 //!
-//!   * `load_grammar(wasm, name, scm) -> {:ok, grammar} | {:error, msg}`
-//!   * `highlight(grammar, src, timeout_ms) -> {:ok, spans} | {:error, msg | :timeout}`
-//!
-//! `highlight` runs on a dirty CPU scheduler and bounds the parse with a wall
-//! clock deadline (a runaway/pathological input can't pin a scheduler forever).
+//! Every parse and every query has a deadline, so no input can hold a scheduler for ever. Each is
+//! there twice, tried in turn (`TreeSitterWasm`): on a normal scheduler, which answers what is done
+//! within a millisecond and says the rest timed out, and then on a dirty one, with the caller's own
+//! deadline.
 
-use std::collections::HashMap;
+mod grammar;
+mod parse;
+mod query;
+
 use std::ops::ControlFlow;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustler::{Binary, Encoder, Env, ResourceArc, Term};
-use streaming_iterator::StreamingIterator;
-use tree_sitter::{
-    wasmtime::Engine, Language, ParseOptions, ParseState, Parser, Query, QueryCursor, WasmStore,
-};
-use wasmtime::{Cache, CacheConfig, Config};
+
+use grammar::Grammar;
+use parse::Parsed;
+use query::{Found, Patterns};
 
 mod atoms {
     rustler::atoms! { ok, error, timeout }
 }
 
-/// A compiled, reusable grammar: a parser with the grammar's wasm store + the
-/// compiled highlights query. `parse` needs `&mut`, and a `ResourceArc` only
-/// hands out `&`, so the mutable state lives behind a `Mutex` — concurrent
-/// `highlight` calls on the same grammar serialize (correct; a single grammar
-/// is cheap to parse, and callers cache one ref per language).
-pub struct Grammar {
-    inner: Mutex<GrammarInner>,
+/// When to give up, if ever.
+#[derive(Clone, Copy)]
+pub struct Until(Option<Instant>);
+
+impl Until {
+    fn after(limit: Duration) -> Self {
+        Until(Instant::now().checked_add(limit))
+    }
+
+    fn passed(&self) -> bool {
+        self.0.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// How long there is still to wait, or `None` when there is no more.
+    fn left(&self) -> Option<Duration> {
+        match self.0 {
+            None => Some(Duration::MAX),
+            Some(at) => at
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero()),
+        }
+    }
+
+    /// What to tell tree-sitter when it asks.
+    fn go_on(&self) -> ControlFlow<()> {
+        if self.passed() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
 }
 
-struct GrammarInner {
-    parser: Parser,
-    query: Query,
-    // Keep the (refcounted) Language alive for as long as the parser/query that
-    // reference it.
-    _language: Language,
-}
-
-#[rustler::resource_impl]
-impl rustler::Resource for Grammar {}
-
-enum HlError {
+pub enum Failed {
     Timeout,
-    Msg(String),
+    Said(String),
+}
+
+impl Encoder for Failed {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Failed::Timeout => (atoms::error(), atoms::timeout()).encode(env),
+            Failed::Said(message) => (atoms::error(), message).encode(env),
+        }
+    }
+}
+
+fn answer<'a>(env: Env<'a>, result: Result<impl Encoder, Failed>) -> Term<'a> {
+    match result {
+        Ok(value) => (atoms::ok(), value).encode(env),
+        Err(failed) => failed.encode(env),
+    }
 }
 
 /// `cache_dir` (an absolute path, or `""` for none) keeps compiled grammars on disk, so a later
@@ -66,141 +95,200 @@ fn load_grammar<'a>(
     scm: String,
     cache_dir: String,
 ) -> Term<'a> {
-    match build(grammar.as_slice(), &name, &scm, &cache_dir) {
-        Ok(g) => (atoms::ok(), ResourceArc::new(g)).encode(env),
-        Err(e) => (atoms::error(), e).encode(env),
-    }
+    let grammar = grammar::build(grammar.as_slice(), &name, &scm, &cache_dir);
+    answer(env, grammar.map(ResourceArc::new).map_err(Failed::Said))
 }
 
-/// One engine per cache directory (and one with none), made on first use and shared by every
-/// grammar after: an engine is thread-safe, and a cache starts a worker thread of its own.
-///
-/// A directory that can't be used (not absolute, not creatable) gets an engine with no cache,
-/// never an error. The cache keys each module on wasmtime's version and the compiler's settings
-/// (`Config::module_version`, the default), and checks the version again when loading one, so
-/// another wasmtime never runs a stale artifact: it misses and compiles.
-fn engine(cache_dir: &str) -> Engine {
-    static ENGINES: OnceLock<Mutex<HashMap<String, Engine>>> = OnceLock::new();
-    let engines = ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut engines = engines
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    engines
-        .entry(cache_dir.to_string())
-        .or_insert_with(|| cached_engine(cache_dir).unwrap_or_else(Engine::default))
-        .clone()
+#[rustler::nif(schedule = "DirtyCpu", name = "load_query_nif")]
+fn load_query(env: Env<'_>, grammar: ResourceArc<Grammar>, scm: String) -> Term<'_> {
+    let patterns = grammar::query(&grammar.language, &scm)
+        .map(|query| ResourceArc::new(Patterns { query, grammar }));
+    answer(env, patterns.map_err(Failed::Said))
 }
 
-fn cached_engine(cache_dir: &str) -> Option<Engine> {
-    if cache_dir.is_empty() {
-        return None;
-    }
+type Ranges = Option<Vec<(usize, usize)>>;
 
-    let mut cache_config = CacheConfig::new();
-    cache_config.with_directory(PathBuf::from(cache_dir));
-    let cache = Cache::new(cache_config).ok()?;
-    let mut config = Config::new();
-    config.cache(Some(cache));
-    Engine::new(&config).ok()
+fn parse<'a>(
+    env: Env<'a>,
+    grammar: ResourceArc<Grammar>,
+    source: Binary<'a>,
+    after: Option<ResourceArc<Parsed>>,
+    ranges: Ranges,
+    until: Until,
+) -> Term<'a> {
+    let (after, ranges) = (after.as_deref(), ranges.as_deref());
+    let parsed = parse::parse(&grammar, source.as_slice(), after, ranges, until);
+    answer(env, parsed.map(ResourceArc::new))
 }
 
-fn build(grammar: &[u8], name: &str, scm: &str, cache_dir: &str) -> Result<Grammar, String> {
-    let engine = engine(cache_dir);
-    let mut store = WasmStore::new(&engine).map_err(|e| format!("wasm_store: {e:?}"))?;
-    let language = store
-        .load_language(name, grammar)
-        .map_err(|e| format!("load_language({name}): {e:?}"))?;
-
-    let mut parser = Parser::new();
-    parser
-        .set_wasm_store(store)
-        .map_err(|e| format!("set_wasm_store: {e:?}"))?;
-    parser
-        .set_language(&language)
-        .map_err(|e| format!("set_language: {e:?}"))?;
-
-    let query = Query::new(&language, scm).map_err(|e| format!("query: {e:?}"))?;
-
-    Ok(Grammar {
-        inner: Mutex::new(GrammarInner {
-            parser,
-            query,
-            _language: language,
-        }),
+#[rustler::nif(name = "parse_quick")]
+fn parse_quick<'a>(
+    env: Env<'a>,
+    grammar: ResourceArc<Grammar>,
+    source: Binary<'a>,
+    after: Option<ResourceArc<Parsed>>,
+    ranges: Ranges,
+    limit_ms: u64,
+) -> Term<'a> {
+    // The earlier text counts too: what is gone from it is taken out of its tree node by node.
+    let before = after.as_ref().map_or(0, |old| old.source.len());
+    let few = source.len().max(before) <= FEW_PARSED;
+    quickly(env, few, limit_ms, |until| {
+        parse(env, grammar, source, after, ranges, until)
     })
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
-fn highlight<'a>(
+#[rustler::nif(schedule = "DirtyCpu", name = "parse_dirty")]
+fn parse_dirty<'a>(
     env: Env<'a>,
     grammar: ResourceArc<Grammar>,
-    src: String,
-    timeout_ms: u64,
+    source: Binary<'a>,
+    after: Option<ResourceArc<Parsed>>,
+    ranges: Ranges,
+    limit_ms: u64,
 ) -> Term<'a> {
-    match run(&grammar, &src, timeout_ms) {
-        Ok(spans) => (atoms::ok(), spans).encode(env),
-        Err(HlError::Timeout) => (atoms::error(), atoms::timeout()).encode(env),
-        Err(HlError::Msg(m)) => (atoms::error(), m).encode(env),
+    parse(env, grammar, source, after, ranges, limit(limit_ms))
+}
+
+fn spans(env: Env<'_>, parsed: ResourceArc<Parsed>, ranges: Ranges, until: Until) -> Term<'_> {
+    let found = query::captures(&parsed, ranges.as_deref(), until);
+    let names = names(env, &parsed.grammar.query);
+    answer(env, found.map(|found| named(env, &names, &found)))
+}
+
+#[rustler::nif(name = "spans_quick")]
+fn spans_quick(
+    env: Env<'_>,
+    parsed: ResourceArc<Parsed>,
+    ranges: Ranges,
+    limit_ms: u64,
+) -> Term<'_> {
+    let few = asked(&parsed, &ranges) <= FEW_ASKED;
+    quickly(env, few, limit_ms, |until| {
+        spans(env, parsed, ranges, until)
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu", name = "spans_dirty")]
+fn spans_dirty(
+    env: Env<'_>,
+    parsed: ResourceArc<Parsed>,
+    ranges: Ranges,
+    limit_ms: u64,
+) -> Term<'_> {
+    spans(env, parsed, ranges, limit(limit_ms))
+}
+
+fn matches(
+    env: Env<'_>,
+    parsed: ResourceArc<Parsed>,
+    patterns: ResourceArc<Patterns>,
+    ranges: Ranges,
+    until: Until,
+) -> Term<'_> {
+    if !parse::same(&parsed.grammar, &patterns.grammar) {
+        return Failed::Said("query: it is for another grammar than the tree's".into()).encode(env);
+    }
+
+    let found = query::matches(&parsed, &patterns.query, ranges.as_deref(), until);
+    let names = names(env, &patterns.query);
+    let each = |one: &Vec<Found>| named(env, &names, one);
+    answer(
+        env,
+        found.map(|found| found.iter().map(each).collect::<Vec<_>>()),
+    )
+}
+
+#[rustler::nif(name = "matches_quick")]
+fn matches_quick(
+    env: Env<'_>,
+    parsed: ResourceArc<Parsed>,
+    patterns: ResourceArc<Patterns>,
+    ranges: Ranges,
+    limit_ms: u64,
+) -> Term<'_> {
+    let few = asked(&parsed, &ranges) <= FEW_ASKED;
+    quickly(env, few, limit_ms, |until| {
+        matches(env, parsed, patterns, ranges, until)
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu", name = "matches_dirty")]
+fn matches_dirty(
+    env: Env<'_>,
+    parsed: ResourceArc<Parsed>,
+    patterns: ResourceArc<Patterns>,
+    ranges: Ranges,
+    limit_ms: u64,
+) -> Term<'_> {
+    matches(env, parsed, patterns, ranges, limit(limit_ms))
+}
+
+#[rustler::nif]
+fn work(parsed: ResourceArc<Parsed>) -> usize {
+    parsed.work
+}
+
+#[rustler::nif(name = "error_nif")]
+fn error(parsed: ResourceArc<Parsed>) -> bool {
+    parsed.tree().root_node().has_error()
+}
+
+/// A query's capture names as terms, made once for a call: every span of one name shares it.
+fn names<'a>(env: Env<'a>, query: &tree_sitter::Query) -> Vec<Term<'a>> {
+    query
+        .capture_names()
+        .iter()
+        .map(|name| name.encode(env))
+        .collect()
+}
+
+fn named<'a>(env: Env<'a>, names: &[Term<'a>], found: &[Found]) -> Vec<Term<'a>> {
+    found
+        .iter()
+        .map(|&(from, to, name)| (from, to, names[name as usize]).encode(env))
+        .collect()
+}
+
+/// What a normal scheduler is given, and how many bytes are few enough to try there: a parse takes
+/// 100 to 300 ns a byte, a query about 60.
+const QUICK: Duration = Duration::from_millis(1);
+const FEW_PARSED: usize = 2_048;
+const FEW_ASKED: usize = 16_384;
+
+fn limit(ms: u64) -> Until {
+    Until::after(Duration::from_millis(ms))
+}
+
+/// How many bytes a query is asked about.
+fn asked(parsed: &Parsed, ranges: &Ranges) -> usize {
+    match ranges {
+        None => parsed.source.len(),
+        Some(ranges) => ranges
+            .iter()
+            .map(|(from, to)| to.saturating_sub(*from))
+            .sum(),
     }
 }
 
-fn run(
-    grammar: &Grammar,
-    src: &str,
-    timeout_ms: u64,
-) -> Result<Vec<(usize, usize, String)>, HlError> {
-    let mut inner = grammar
-        .inner
-        .lock()
-        .map_err(|_| HlError::Msg("grammar mutex poisoned".into()))?;
-    let GrammarInner { parser, query, .. } = &mut *inner;
-
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-
-    // Bound the parse: cancel once the wall clock passes the deadline.
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut on_progress = |_s: &ParseState| -> ControlFlow<()> {
-        if Instant::now() >= deadline {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    };
-    let opts = ParseOptions::new().progress_callback(&mut on_progress);
-
-    let tree = match parser.parse_with_options(
-        &mut |i, _| (i < len).then(|| &bytes[i..]).unwrap_or_default(),
-        None,
-        Some(opts),
-    ) {
-        Some(tree) => tree,
-        None => {
-            // A cancelled (or otherwise incomplete) parse leaves this cached
-            // parser halted mid-document; the next call would resume it and
-            // corrupt the result. Reset so the next highlight starts fresh.
-            let timed_out = Instant::now() >= deadline;
-            parser.reset();
-            return if timed_out {
-                Err(HlError::Timeout)
-            } else {
-                Err(HlError::Msg("parse returned None".into()))
-            };
-        }
-    };
-
-    let names = query.capture_names();
-    let mut cursor = QueryCursor::new();
-    let mut caps = cursor.captures(query, tree.root_node(), bytes);
-
-    let mut spans = Vec::new();
-    while let Some((mat, idx)) = caps.next() {
-        let cap = mat.captures[*idx];
-        let r = cap.node.byte_range();
-        spans.push((r.start, r.end, names[cap.index as usize].to_string()));
+/// Do `what` on a normal scheduler, if there is `few` enough to do for that, and tell it how much
+/// of a time slice (a millisecond) it took, so the caller's process gives way as it would have for
+/// as much Elixir.
+fn quickly<'a>(
+    env: Env<'a>,
+    few: bool,
+    limit_ms: u64,
+    what: impl FnOnce(Until) -> Term<'a>,
+) -> Term<'a> {
+    if !few {
+        return Failed::Timeout.encode(env);
     }
-    Ok(spans)
+
+    let start = Instant::now();
+    let term = what(Until::after(QUICK.min(Duration::from_millis(limit_ms))));
+    let percent = (start.elapsed().as_micros() / 10).clamp(1, 100) as i32;
+    rustler::schedule::consume_timeslice(env, percent);
+    term
 }
 
 rustler::init!("Elixir.TreeSitterWasm");

@@ -13,8 +13,7 @@ data.
 It returns **capture spans** — `{byte_start, byte_end, capture_name}` — which is
 the engine↔theme contract (the caller maps capture names to colors).
 
-Two steps: compile a grammar once into a reusable handle, then highlight many
-times against it.
+Compile a grammar once into a reusable handle, then highlight against it:
 
 ```elixir
 wasm = File.read!("tree-sitter-json.wasm")   # `tree-sitter build --wasm`
@@ -22,23 +21,52 @@ scm  = File.read!("highlights.scm")          # the grammar's query
 
 {:ok, g} = TreeSitterWasm.load_grammar(wasm, "json", scm)
 TreeSitterWasm.highlight(g, ~s({"n": 42}))
-#=> {:ok, [{1, 4, "string.special.key"}, {1, 4, "string"}, {7, 9, "number"}]}
-
-TreeSitterWasm.highlight(g, huge_input, 50)    # bound the parse to 50 ms
-#=> {:error, :timeout}
+#=> {:ok, [{1, 4, "string.special.key"}, {1, 4, "string"}, {6, 8, "number"}]}
 
 TreeSitterWasm.load_grammar("garbage", "json", scm)
 #=> {:error, "load_language(json): WasmError { kind: Parse, ... }"}   # no crash
 ```
 
-## Status
+An editor keeps the tree instead, asks it about the bytes on screen, and parses
+only what changed:
 
-Early — extracted from a load-path spike. The compiled grammar (parser + wasm
-store + query) is cached in a `ResourceArc`, so only `highlight/2,3` runs per
-call; it executes on a dirty CPU scheduler, bounds the parse with a wall-clock
-deadline (`{:error, :timeout}`), and returns an `{:error, reason}` tuple for any
-failure rather than crashing the VM. Concurrent `highlight` calls on one grammar
-serialize on a mutex (cache one handle per language).
+```elixir
+{:ok, tree} = TreeSitterWasm.parse(g, text)
+{:ok, spans} = TreeSitterWasm.spans(tree, [{from, to}])
+
+{:ok, tree} = TreeSitterWasm.parse(g, edited, after: tree)
+```
+
+- **`parse/3`** gives a tree: a reference that never changes, so any number of
+  processes read it at once, and the memory goes with the last reference.
+  `:after` takes the tree of an earlier version of the text. The edit between the
+  two is found by comparing them, so there is none to get wrong. `:ranges` reads
+  only some of the bytes, as if the rest weren't there: for one language's parts
+  of a text in another.
+- **`spans/3`** gives the captures over the bytes asked about: exactly those of
+  the whole text that overlap them.
+- **`load_query/2`** and **`matches/4`** ask a query of your own, such as one that
+  finds the other languages in a text. Each match comes whole.
+
+What that saves, measured on 8 cores:
+
+| text | parsed whole | after a one-character edit | spans of it all | of 3,000 bytes |
+| --- | --- | --- | --- | --- |
+| TypeScript, 474 KB | 173 ms | 0.4 ms | 112 ms | 0.3 ms |
+| JSON, 199 KB | 18 ms | 2.7 ms | 23 ms | 0.1 ms |
+| Elixir, 242 KB | 63 ms | 34 ms | 28 ms | 0.3 ms |
+| Markdown, 645 KB | 189 ms | 77 ms | 27 ms | 0.1 ms |
+
+How much of a tree is used again is up to the grammar: the parser can't reuse
+what it read while the grammar was still ambiguous, which is much of Elixir and
+of Markdown. A tree takes some 10 to 60 times the text's size in memory.
+
+Every parse and query has a deadline (`{:error, :timeout}`), so no input holds a
+scheduler for ever. Small ones are tried on a normal scheduler for up to a
+millisecond; the rest run on a dirty one. Any failure is an `{:error, reason}`,
+never a crash. One text at a time is parsed per grammar handle, and the others
+wait, within their own deadlines (cache one handle per language); queries don't
+wait for each other.
 
 **The compile cache.** `load_grammar(wasm, name, scm, cache_dir: dir)` keeps
 wasmtime's compiled code for each grammar in `dir`, so the next load of the same
@@ -50,8 +78,7 @@ cache doesn't cover. Entries are keyed on wasmtime's version and compiler
 settings, so an upgraded NIF compiles afresh; an entry that won't load is
 compiled again; a directory that can't be used means no cache, never an error.
 
-**Not yet done (planned):** incremental reparse via a persistent `Tree` (edits
-re-use the prior tree); precompiled distribution via `rustler_precompiled`.
+**Not yet done:** precompiled distribution via `rustler_precompiled`.
 
 ## Requirements
 
