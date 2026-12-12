@@ -25,26 +25,28 @@ pub struct Grammar {
 impl rustler::Resource for Grammar {}
 
 impl Grammar {
-    /// The parser, once it is free, or `None` when `until` passes first.
+    /// The parser, once it is free, or `None` when `until` passes first, or had already.
     pub fn parser(&self, until: Until) -> Option<Lent<'_>> {
         let mut held = self
             .parser
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        while held.is_none() {
+        loop {
             let left = until.left()?;
+            if held.is_some() {
+                return Some(Lent {
+                    grammar: self,
+                    parser: held.take(),
+                });
+            }
+
             held = self
                 .back
                 .wait_timeout(held, left)
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
-
-        Some(Lent {
-            grammar: self,
-            parser: held.take(),
-        })
     }
 }
 
@@ -121,6 +123,13 @@ fn cached_engine(cache_dir: &str) -> Option<Engine> {
 }
 
 pub fn build(grammar: &[u8], name: &str, scm: &str, cache_dir: &str) -> Result<Grammar, String> {
+    // The binding makes a C string of it, and panics where it can't.
+    if name.contains('\0') {
+        return Err(format!(
+            "load_language({name:?}): a name can't have a zero byte in it"
+        ));
+    }
+
     let engine = engine(cache_dir);
     let mut store = WasmStore::new(&engine).map_err(|e| format!("wasm_store: {e:?}"))?;
     let language = store

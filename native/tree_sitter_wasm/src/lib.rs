@@ -7,13 +7,14 @@
 //!
 //! - `grammar.rs`: a compiled grammar, the expensive step, done once (a `ResourceArc`);
 //! - `parse.rs`: a text's tree, from nothing or from the last version's;
-//! - `query.rs`: the spans and matches over some bytes of it.
+//! - `query.rs`: the spans and matches over some bytes of it;
+//! - `deep.rs`: a stack for a text nested as deep as it can be.
 //!
-//! Every parse and every query has a deadline, so no input can hold a scheduler for ever. Each is
-//! there twice, tried in turn (`TreeSitterWasm`): on a normal scheduler, which answers what is done
-//! within a millisecond and says the rest timed out, and then on a dirty one, with the caller's own
-//! deadline.
+//! Every parse and every query has a deadline. Each is there twice, tried in turn
+//! (`TreeSitterWasm`): on a normal scheduler, which answers what is done within a millisecond and
+//! says the rest timed out, and then on a dirty one, with the caller's own deadline.
 
+mod deep;
 mod grammar;
 mod parse;
 mod query;
@@ -95,15 +96,23 @@ fn load_grammar<'a>(
     scm: String,
     cache_dir: String,
 ) -> Term<'a> {
-    let grammar = grammar::build(grammar.as_slice(), &name, &scm, &cache_dir);
-    answer(env, grammar.map(ResourceArc::new).map_err(Failed::Said))
+    let wasm = grammar.as_slice();
+    let grammar = deep::run(scm.len() * deep::QUERY, || {
+        grammar::build(wasm, &name, &scm, &cache_dir)
+    });
+    answer(env, said(grammar).map(ResourceArc::new))
 }
 
 #[rustler::nif(schedule = "DirtyCpu", name = "load_query_nif")]
 fn load_query(env: Env<'_>, grammar: ResourceArc<Grammar>, scm: String) -> Term<'_> {
-    let patterns = grammar::query(&grammar.language, &scm)
-        .map(|query| ResourceArc::new(Patterns { query, grammar }));
-    answer(env, patterns.map_err(Failed::Said))
+    let language = &grammar.language;
+    let query = deep::run(scm.len() * deep::QUERY, || grammar::query(language, &scm));
+    let patterns = said(query).map(|query| Patterns { query, grammar });
+    answer(env, patterns.map(ResourceArc::new))
+}
+
+fn said<T>(made: Result<Result<T, String>, Failed>) -> Result<T, Failed> {
+    made?.map_err(Failed::Said)
 }
 
 type Ranges = Option<Vec<(usize, usize)>>;
@@ -114,10 +123,11 @@ fn parse<'a>(
     source: Binary<'a>,
     after: Option<ResourceArc<Parsed>>,
     ranges: Ranges,
+    small: bool,
     until: Until,
 ) -> Term<'a> {
     let (after, ranges) = (after.as_deref(), ranges.as_deref());
-    let parsed = parse::parse(&grammar, source.as_slice(), after, ranges, until);
+    let parsed = parse::parse(&grammar, source.as_slice(), after, ranges, small, until);
     answer(env, parsed.map(ResourceArc::new))
 }
 
@@ -134,7 +144,7 @@ fn parse_quick<'a>(
     let before = after.as_ref().map_or(0, |old| old.source.len());
     let few = source.len().max(before) <= FEW_PARSED;
     quickly(env, few, limit_ms, |until| {
-        parse(env, grammar, source, after, ranges, until)
+        parse(env, grammar, source, after, ranges, true, until)
     })
 }
 
@@ -147,7 +157,7 @@ fn parse_dirty<'a>(
     ranges: Ranges,
     limit_ms: u64,
 ) -> Term<'a> {
-    parse(env, grammar, source, after, ranges, limit(limit_ms))
+    parse(env, grammar, source, after, ranges, false, limit(limit_ms))
 }
 
 fn spans(env: Env<'_>, parsed: ResourceArc<Parsed>, ranges: Ranges, until: Until) -> Term<'_> {

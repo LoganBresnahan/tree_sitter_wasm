@@ -1,15 +1,16 @@
 defmodule TreeSitterWasmTest do
   use ExUnit.Case, async: true
 
-  # Frozen fixtures: a portable grammar built once by `tree-sitter build --wasm`
-  # (wasi-sdk) + the grammar's highlights query. Pinned so the test is
-  # self-contained and deterministic.
+  # Frozen fixtures: portable grammars built once by `tree-sitter build --wasm`
+  # (wasi-sdk) + JSON's highlights query. Pinned so the test is self-contained and
+  # deterministic.
   @wasm File.read!(Path.join(__DIR__, "fixtures/tree-sitter-json.wasm"))
   @scm File.read!(Path.join(__DIR__, "fixtures/json-highlights.scm"))
+  @markdown File.read!(Path.join(__DIR__, "fixtures/tree-sitter-markdown_inline.wasm"))
   @src ~s({"greet": "hi\\n", "n": 42, "arr": [true, null, 3.14]})
 
-  defp grammar! do
-    assert {:ok, g} = TreeSitterWasm.load_grammar(@wasm, "json", @scm)
+  defp grammar!(scm \\ @scm) do
+    assert {:ok, g} = TreeSitterWasm.load_grammar(@wasm, "json", scm)
     g
   end
 
@@ -126,6 +127,28 @@ defmodule TreeSitterWasmTest do
     assert msg =~ "query"
   end
 
+  test "load_grammar reports a name that no grammar can have as an error too" do
+    assert {:error, "load_language" <> _} = TreeSitterWasm.load_grammar(@wasm, "js\0n", @scm)
+  end
+
+  # Each of these ran out of a dirty scheduler's stack (320 KB), and that was the end of the VM.
+  describe "nested thousands deep" do
+    test "a text is read, and one that is given up on does no harm either" do
+      {:ok, g} = TreeSitterWasm.load_grammar(@markdown, "markdown_inline", "(inline) @all")
+      deep = String.duplicate("[a](", 30_000)
+      assert {:error, :timeout} = TreeSitterWasm.parse(g, deep, timeout_ms: 5)
+      assert TreeSitterWasm.highlight(g, deep) == {:ok, [{0, 120_000, "all"}]}
+    end
+
+    test "a query is an error like any other" do
+      assert {:error, "query: " <> _} =
+               TreeSitterWasm.load_query(grammar!(), String.duplicate("(", 20_000))
+
+      assert {:error, "query: " <> _} =
+               TreeSitterWasm.load_grammar(@wasm, "json", String.duplicate("(", 20_000))
+    end
+  end
+
   # An array of `n` objects, some 60 bytes each.
   defp rows(n) do
     "[\n" <>
@@ -175,6 +198,56 @@ defmodule TreeSitterWasmTest do
       assert spans!(tree, []) == []
       assert spans!(tree, [{9, 9}]) == []
       assert spans!(tree, [{byte_size(text), byte_size(text) + 10}]) == []
+    end
+
+    test "nor is one given for bytes beside it, when its match touches them" do
+      g = grammar!("(array [(number) (string)]* @item)")
+      tree = parse!(g, ~s([1, 2, 1, "a", 1]))
+      assert spans!(tree) == [{1, 2, "item"}]
+      assert spans!(tree, [{0, 1}]) == []
+      assert spans!(tree, [{0, 1}, {1, 20}]) == [{1, 2, "item"}]
+    end
+
+    test "come as they start, the wider first, then the outer, then by their pattern" do
+      order = fn scm, text ->
+        for {_, _, name} <- spans!(parse!(grammar!(scm), text)), do: name
+      end
+
+      assert order.("(string) @key\n(pair) @pair", ~s({"a": 1})) == ["pair", "key"]
+
+      # The pair is whole only once its value is read, the string before that.
+      scm = "(pair (string) @key (number) @value)\n(string) @string"
+      assert order.(scm, ~s({"a": 1})) == ["key", "string", "value"]
+
+      # All three of the same two bytes.
+      assert order.("(number) @b\n(number) @a\n(document) @all", "12") == ["all", "b", "a"]
+    end
+
+    test "one of no bytes is left out: the parser's own, for what is missing" do
+      g = grammar!(~S|["[" "]"] @bracket|)
+      {:ok, query} = TreeSitterWasm.load_query(g, ~S|"]" @close|)
+      tree = parse!(g, "[1 ")
+      assert TreeSitterWasm.matches(tree, query) == {:ok, [[{2, 2, "close"}]]}
+      assert spans!(tree) == [{0, 1, "bracket"}]
+    end
+
+    test "a match can have thousands" do
+      g = grammar!("((comment)+ @c)")
+      comments = String.duplicate("//a\n", 5_000)
+      assert {:ok, spans} = TreeSitterWasm.highlight(g, "[" <> comments <> "1]")
+      assert length(spans) == 5_000
+    end
+
+    test "asked for over no bytes there are none" do
+      g = grammar!("(array) @all")
+      {:ok, query} = TreeSitterWasm.load_query(g, "(array) @all")
+      tree = parse!(g, "[1]")
+      assert TreeSitterWasm.matches(tree, query, [{0, 1}]) == {:ok, [[{0, 3, "all"}]]}
+
+      for none <- [[], [{0, 0}], [{1, 1}], [{3, 9}]] do
+        assert spans!(tree, none) == []
+        assert TreeSitterWasm.matches(tree, query, none) == {:ok, []}
+      end
     end
 
     test "a text can be empty, or not text at all" do
@@ -279,11 +352,41 @@ defmodule TreeSitterWasmTest do
       assert spans!(again) == spans!(parse!(g, @mixed, ranges: [{28, 36}]))
     end
 
+    # "12" read as far as the 1, and then all of it: one number, though the 1 is as it was.
+    test "what is found then is what a parse from nothing finds" do
+      g = grammar!()
+
+      for text <- ["12", "1 2", "[1,2]", "123", ~s("ab"), ~s([12,"a"])] do
+        size = byte_size(text)
+        some = for from <- 0..(size - 1), to <- (from + 1)..size, do: [{from, to}]
+        two = for [{a, b}] <- some, [{c, d}] <- some, b <= c, do: [{a, b}, {c, d}]
+        fresh = Map.new(some ++ two, &{&1, parse!(g, text, ranges: &1)})
+
+        for {before, tree} <- fresh, {now, want} <- fresh, before != now do
+          again = parse!(g, text, ranges: now, after: tree)
+          assert {text, before, now, spans!(again)} == {text, before, now, spans!(want)}
+        end
+      end
+    end
+
+    test "two that touch are one" do
+      g = grammar!()
+      assert spans!(parse!(g, "[12]", ranges: [{0, 2}, {2, 2}, {2, 4}])) == [{1, 3, "number"}]
+    end
+
     test "out of order, overlapping or past the end they are an error" do
       g = grammar!()
+      {:ok, query} = TreeSitterWasm.load_query(g, "(number) @n")
+      tree = parse!(g, @mixed)
 
       for ranges <- [[{13, 22}, {2, 11}], [{2, 11}, {10, 23}], [{11, 2}], [{0, 1_000}]] do
         assert {:error, "ranges: " <> _} = TreeSitterWasm.parse(g, @mixed, ranges: ranges)
+
+        # To ask past a text's end is fine.
+        if ranges != [{0, 1_000}] do
+          assert {:error, "ranges: " <> _} = TreeSitterWasm.spans(tree, ranges)
+          assert {:error, "ranges: " <> _} = TreeSitterWasm.matches(tree, query, ranges)
+        end
       end
 
       # And the next parse has nothing of them.
@@ -335,6 +438,7 @@ defmodule TreeSitterWasmTest do
       {:ok, query} = TreeSitterWasm.load_query(g, "(pair (string) @a (string) @b)")
 
       assert {:error, :timeout} = TreeSitterWasm.parse(g, text, timeout_ms: 0)
+      assert {:error, :timeout} = TreeSitterWasm.parse(g, "1", timeout_ms: 0)
 
       assert {:error, :timeout} =
                TreeSitterWasm.parse(g, text, timeout_ms: 0, after: parse!(g, ""))
@@ -343,8 +447,40 @@ defmodule TreeSitterWasmTest do
       assert {:error, :timeout} = TreeSitterWasm.matches(tree, query, :all, 0)
       assert {:error, :timeout} = TreeSitterWasm.spans(tree, [{0, byte_size(text)}], 0)
 
-      # A few bytes are too few to stop: an answer that is there is given.
-      assert {:ok, _} = TreeSitterWasm.spans(tree, [{0, 20}], 0)
+      # However little there is to do, or between however many ranges it is.
+      assert {:error, :timeout} = TreeSitterWasm.spans(tree, [{0, 20}], 0)
+      each = for at <- 0..10_000, do: {at, at + 1}
+      assert {:error, :timeout} = TreeSitterWasm.spans(tree, each, 0)
+      assert {:error, :timeout} = TreeSitterWasm.matches(tree, query, each, 0)
+    end
+
+    # It takes what it was given then, not what all of it would. The array in the second may still
+    # be a match until the text's end: every number waited for that, with no look at the clock.
+    test "holds where nothing is found, and where a match begun earlier is still open" do
+      for scm <- ["(null) @none", "((array) @a . (null))\n(number) @n"] do
+        tree = parse!(grammar!(scm), "[" <> String.duplicate("1,", 300_000) <> "1]")
+        assert {:error, :timeout} = TreeSitterWasm.spans(tree, :all, 1)
+        assert least(tree, 1) * 4 < least(tree, 60_000)
+      end
+    end
+
+    # tree-sitter looks at the clock every hundred steps, but not at one that ends a match. An
+    # array in an array takes five, so from one start in five it would never look.
+    test "holds where every look at the clock would fall on a match" do
+      g = grammar!("(array) @a")
+
+      for before <- 0..4 do
+        [open, close] = for bracket <- ["[", "]"], do: String.duplicate(bracket, 60_000)
+        tree = parse!(g, "[" <> String.duplicate("null,", before) <> open <> close <> "]")
+        assert {:error, :timeout} = TreeSitterWasm.spans(tree, :all, 1)
+        assert least(tree, 1) * 4 < least(tree, 60_000)
+      end
+    end
+
+    # How long every span of it takes within `limit`, at the least of a few times.
+    defp least(tree, limit) do
+      look = fn -> TreeSitterWasm.spans(tree, :all, limit) end
+      Enum.min(for _ <- 1..5, do: elem(:timer.tc(look), 0))
     end
 
     # What is too much for a normal scheduler's millisecond is done on a dirty one.

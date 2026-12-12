@@ -43,8 +43,8 @@ only what changed:
   two is found by comparing them, so there is none to get wrong. `:ranges` reads
   only some of the bytes, as if the rest weren't there: for one language's parts
   of a text in another.
-- **`spans/3`** gives the captures over the bytes asked about: exactly those of
-  the whole text that overlap them.
+- **`spans/3`** gives the captures over the bytes asked about: those of the whole
+  text that overlap them.
 - **`load_query/2`** and **`matches/4`** ask a query of your own, such as one that
   finds the other languages in a text. Each match comes whole.
 
@@ -52,21 +52,24 @@ What that saves, measured on 8 cores:
 
 | text | parsed whole | after a one-character edit | spans of it all | of 3,000 bytes |
 | --- | --- | --- | --- | --- |
-| TypeScript, 474 KB | 173 ms | 0.4 ms | 112 ms | 0.3 ms |
-| JSON, 199 KB | 18 ms | 2.7 ms | 23 ms | 0.1 ms |
-| Elixir, 242 KB | 63 ms | 34 ms | 28 ms | 0.3 ms |
-| Markdown, 645 KB | 189 ms | 77 ms | 27 ms | 0.1 ms |
+| TypeScript, 474 KB | 72 ms | 0.7 ms | 42 ms | 0.3 ms |
+| JSON, 199 KB | 18 ms | 1.1 ms | 7.7 ms | 0.1 ms |
+| Elixir, 242 KB | 63 ms | 33 ms | 23 ms | 0.2 ms |
+| Markdown, 645 KB | 188 ms | 73 ms | 26 ms | 0.1 ms |
 
 How much of a tree is used again is up to the grammar: the parser can't reuse
 what it read while the grammar was still ambiguous, which is much of Elixir and
 of Markdown. A tree takes some 10 to 60 times the text's size in memory.
 
-Every parse and query has a deadline (`{:error, :timeout}`), so no input holds a
-scheduler for ever. Small ones are tried on a normal scheduler for up to a
-millisecond; the rest run on a dirty one. Any failure is an `{:error, reason}`,
-never a crash. One text at a time is parsed per grammar handle, and the others
-wait, within their own deadlines (cache one handle per language); queries don't
-wait for each other.
+Every parse and query has a deadline (`{:error, :timeout}`). Small ones are
+tried on a normal scheduler for up to a millisecond; the rest run on a dirty
+one. Any failure is an `{:error, reason}`, never a crash, and a text can be
+nested as deep as it likes: tree-sitter calls itself for each level of some,
+which ran out of a scheduler's stack and ended the VM, so they are parsed on a
+thread with a stack for it. A text made for that can still overrun its deadline:
+the module's docs say how. One text at a time is parsed per grammar handle, and
+the others wait, within their own deadlines (cache one handle per language);
+queries don't wait for each other.
 
 **The compile cache.** `load_grammar(wasm, name, scm, cache_dir: dir)` keeps
 wasmtime's compiled code for each grammar in `dir`, so the next load of the same
@@ -90,5 +93,6 @@ compiled again; a directory that can't be used means no cache, never an error.
 
 ## License
 
-[Apache-2.0](LICENSE). The test fixtures (a tree-sitter-json grammar and its query)
-keep their MIT licence; see [NOTICE](NOTICE).
+[Apache-2.0](LICENSE). The test fixtures (a tree-sitter-json grammar and its query,
+and tree-sitter-markdown's inline grammar) keep their MIT licences; see
+[NOTICE](NOTICE).

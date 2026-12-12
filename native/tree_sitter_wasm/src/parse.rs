@@ -1,14 +1,16 @@
 //! A text's syntax tree, made from nothing or from the tree of an earlier version of the text.
 
-use std::ops::{ControlFlow, Range};
+use std::collections::HashSet;
+use std::iter;
+use std::ops::ControlFlow;
 use std::sync::{mpsc, OnceLock};
 use std::thread;
 
 use rustler::ResourceArc;
-use tree_sitter::{InputEdit, ParseOptions, ParseState, Point, Tree};
+use tree_sitter::{InputEdit, ParseOptions, ParseState, Point, Range, Tree};
 
 use crate::grammar::Grammar;
-use crate::{Failed, Until};
+use crate::{deep, Failed, Until};
 
 /// A text and its tree, never changed once made, so any number of callers read it at once.
 pub struct Parsed {
@@ -65,11 +67,13 @@ fn free_elsewhere(tree: Tree) {
 /// read again: `edit` finds that, so there is no edit to be given wrong. A tree by another
 /// grammar (its package replaced, say) is no use and is left aside. With `ranges`, only those
 /// bytes are read, as if the rest weren't there, and every node keeps its place in `source`.
+/// `small` is for a text that this thread's stack is enough for, however deep it is (`deep`).
 pub fn parse(
     grammar: &ResourceArc<Grammar>,
     source: &[u8],
     after: Option<&Parsed>,
     ranges: Option<&[(usize, usize)]>,
+    small: bool,
     until: Until,
 ) -> Result<Parsed, Failed> {
     let included = included(source, ranges)?;
@@ -81,6 +85,9 @@ pub fn parse(
         if let Some(edit) = edit(&old.source, source) {
             tree.edit(&edit);
         }
+        for (at, point) in changed(&tree.included_ranges(), &included) {
+            tree.edit(&nothing(at, point));
+        }
         tree
     });
 
@@ -89,17 +96,27 @@ pub fn parse(
         .set_included_ranges(&included)
         .map_err(|e| Failed::Said(format!("ranges: out of order at {}", e.0)))?;
 
-    let mut work = 0;
-    let mut on_progress = |_: &ParseState| -> ControlFlow<()> {
-        work += 1;
-        until.go_on()
-    };
+    let read = move || {
+        // Given back here, since to start it over lets go of what it read too.
+        let mut parser = parser;
+        let mut work = 0;
+        let mut on_progress = |_: &ParseState| -> ControlFlow<()> {
+            work += 1;
+            until.go_on()
+        };
 
-    let tree = parser.parse_with_options(
-        &mut |at, _| source.get(at..).unwrap_or_default(),
-        edited.as_ref(),
-        Some(ParseOptions::new().progress_callback(&mut on_progress)),
-    );
+        let tree = parser.parse_with_options(
+            &mut |at, _| source.get(at..).unwrap_or_default(),
+            edited.as_ref(),
+            Some(ParseOptions::new().progress_callback(&mut on_progress)),
+        );
+        (tree, work)
+    };
+    let (tree, work) = if small {
+        read()
+    } else {
+        deep::run(source.len() * deep::TEXT, read)?
+    };
 
     match tree {
         Some(tree) => Ok(Parsed {
@@ -214,35 +231,97 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// `ranges` as the parser takes them. None of them at all means the whole text to it, so a text
-/// with nothing to read is one empty range.
-fn included(
-    source: &[u8],
-    ranges: Option<&[(usize, usize)]>,
-) -> Result<Vec<tree_sitter::Range>, Failed> {
+/// `ranges` as the parser takes them, those that touch as one: where a range starts, a grammar can
+/// take what comes for the start of something. None of them at all means the whole text to it, so
+/// a text with nothing to read is one empty range.
+fn included(source: &[u8], ranges: Option<&[(usize, usize)]>) -> Result<Vec<Range>, Failed> {
     let Some(ranges) = ranges else {
-        return Ok(Vec::new());
+        return Ok(vec![WHOLE]);
     };
-    let ranges = if ranges.is_empty() { &[(0, 0)] } else { ranges };
     let mut rows = Rows::of(source);
+    let mut included: Vec<Range> = Vec::new();
     let mut last = 0;
 
-    ranges
-        .iter()
-        .map(|&(from, to)| {
-            if from < last || to < from || to > source.len() {
-                return Err(Failed::Said(format!(
-                    "ranges: {from}..{to} is out of place"
-                )));
+    for &(from, to) in ranges {
+        if from < last || to < from || to > source.len() {
+            return Err(Failed::Said(format!(
+                "ranges: {from}..{to} is out of place"
+            )));
+        }
+        last = to;
+        let (start_point, end_point) = (rows.point(from), rows.point(to));
+
+        match included.last_mut() {
+            Some(before) if before.end_byte == from => {
+                before.end_byte = to;
+                before.end_point = end_point;
             }
-            last = to;
-            let Range { start, end } = rows.point(from)..rows.point(to);
-            Ok(tree_sitter::Range {
+            _ if from == to => {}
+            _ => included.push(Range {
                 start_byte: from,
                 end_byte: to,
-                start_point: start,
-                end_point: end,
-            })
-        })
+                start_point,
+                end_point,
+            }),
+        }
+    }
+
+    if included.is_empty() {
+        included.push(Range {
+            end_byte: 0,
+            end_point: Point::new(0, 0),
+            ..WHOLE
+        });
+    }
+    Ok(included)
+}
+
+/// The whole of a text, whatever its length, as tree-sitter has it.
+const WHOLE: Range = Range {
+    start_byte: 0,
+    end_byte: u32::MAX as usize,
+    start_point: Point { row: 0, column: 0 },
+    end_point: Point {
+        row: u32::MAX as usize,
+        column: u32::MAX as usize,
+    },
+};
+
+/// Where what comes next is another byte now, though the text there is the same: both sides of
+/// each gap between ranges that only one of the two has. The parser looks at what is in a changed
+/// range again, but uses a token again that ended where one did, though it could go on now.
+fn changed(before: &[Range], now: &[Range]) -> Vec<(usize, Point)> {
+    let gaps = |ranges: &[Range]| -> HashSet<[(usize, Point); 2]> {
+        let first = iter::once((0, WHOLE.start_point));
+        let ends = first.chain(ranges.iter().map(|range| (range.end_byte, range.end_point)));
+        let last = iter::once((WHOLE.end_byte, WHOLE.end_point));
+        let starts = ranges
+            .iter()
+            .map(|range| (range.start_byte, range.start_point));
+        ends.zip(starts.chain(last))
+            .map(|(end, start)| [end, start])
+            .collect()
+    };
+
+    let sides = gaps(before)
+        .symmetric_difference(&gaps(now))
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    sides
+        .into_iter()
+        .filter(|(at, _)| *at < WHOLE.end_byte)
         .collect()
+}
+
+/// An edit that changes nothing: what is at `at` is read again.
+fn nothing(at: usize, point: Point) -> InputEdit {
+    InputEdit {
+        start_byte: at,
+        old_end_byte: at,
+        new_end_byte: at,
+        start_position: point,
+        old_end_position: point,
+        new_end_position: point,
+    }
 }

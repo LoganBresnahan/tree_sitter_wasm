@@ -18,9 +18,21 @@ defmodule TreeSitterWasm do
   A grammar, a query and a tree are references: compiled or parsed once, never changed after,
   and good in any process, any number at a time. The memory goes when the last reference does.
 
-  Every parse and query has a deadline, so no input can hold a scheduler for ever. A small one is
-  tried on a normal scheduler, for up to a millisecond; one that is big or needs longer runs on
-  a dirty one.
+  Every parse and query has a deadline. A small one is tried on a normal scheduler, for up to a
+  millisecond; one that is big or needs longer runs on a dirty one.
+
+  ## What a deadline doesn't stop
+
+  tree-sitter looks at the clock between its steps. In files people wrote, up to 600 KB of 16
+  languages, that stopped a parse no more than 20 ms past its limit, and a query 1 ms. A few steps
+  can be long in a text made for it:
+
+  * one token: a grammar may read to the text's end to find it, and again for the next. 32 KB of
+    NUL bytes in Bash take 11 s;
+  * the end of a parse, for a tree that is one long row or thousands of levels deep.
+
+  A grammar parses one text at a time, and each caller that waits for it holds a dirty scheduler,
+  up to its own deadline.
   """
   use Rustler, otp_app: :tree_sitter_wasm, crate: "tree_sitter_wasm"
 
@@ -86,10 +98,13 @@ defmodule TreeSitterWasm do
   * `:after` — a tree of an earlier version of this text. What changed since is found by
     comparing the two texts, and the rest of the tree is used again, so after an edit the parse
     costs about what changed (some grammars let less be used again: their own ambiguity). A tree
-    by another grammar is left aside. Where the text has a syntax error the two ways can, now
-    and then, disagree about what is around it; a parse without `:after` is the same each time.
+    by another grammar is left aside. The tree can, now and then, differ from one parsed without
+    it: around a syntax error, and anywhere with a grammar that decides by text further on and
+    doesn't tell tree-sitter so, as tree-sitter-markdown's inline one does. A parse without
+    `:after` is the same each time.
   * `:ranges` — the bytes to read, in order and none overlapping, as if the rest weren't there:
-    for one language's parts of a text in another. Every span keeps its place in `source`.
+    for one language's parts of a text in another. Two that touch are read as one. Every span
+    keeps its place in `source`.
   * `:timeout_ms` — the deadline (#{@default_timeout_ms}), the wait for the grammar's parser
     included: a grammar parses one text at a time.
 
@@ -110,14 +125,19 @@ defmodule TreeSitterWasm do
   The captures of the grammar's query over the bytes `ranges` (in order, none overlapping), or
   over the whole text (`:all`).
 
-  They come in the order they start, those of an earlier pattern first where two start together.
-  They are exactly those of the whole text that overlap the ranges, so a screen's worth costs
-  the screen, whatever the file's size. One of no bytes is left out.
+  They come in the order they start, the wider first. Of the same bytes an outer node's come
+  before an inner one's, and one node's as the query has them.
 
-  Returns `{:ok, spans}`, or `{:error, :timeout}` past `timeout_ms`.
+  They are those of the whole text that overlap the ranges, so a screen's worth costs the screen,
+  whatever the file's size. One of no bytes is left out. A pattern can be so loose that what it
+  finds depends on where the search starts: two wildcards side by side, `((_) @a (_) @b)`, can
+  miss a match that begins before the ranges.
+
+  Returns `{:ok, spans}`, `{:error, :timeout}` past `timeout_ms`, or `{:error, message}` for
+  ranges out of order.
   """
   @spec spans(tree(), [range()] | :all, non_neg_integer()) ::
-          {:ok, [span()]} | {:error, :timeout}
+          {:ok, [span()]} | {:error, :timeout | String.t()}
   def spans(tree, ranges \\ :all, timeout_ms \\ @default_timeout_ms) do
     ranges = if ranges != :all, do: ranges
 
@@ -130,8 +150,8 @@ defmodule TreeSitterWasm do
   list of all its captures, those outside the ranges too. One that touches two ranges is there
   for each.
 
-  Returns `{:ok, matches}`, `{:error, :timeout}`, or `{:error, message}` for a query of another
-  grammar than the tree's.
+  Returns `{:ok, matches}`, `{:error, :timeout}`, or `{:error, message}` for ranges out of order
+  or a query of another grammar than the tree's.
   """
   @spec matches(tree(), query(), [range()] | :all, non_neg_integer()) ::
           {:ok, [[span()]]} | {:error, :timeout | String.t()}
