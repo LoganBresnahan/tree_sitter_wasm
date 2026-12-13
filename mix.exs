@@ -7,7 +7,7 @@ defmodule TreeSitterWasm.MixProject do
   def project do
     [
       app: :tree_sitter_wasm,
-      version: "0.1.1",
+      version: "0.1.2",
       elixir: "~> 1.17",
       description: "A tree-sitter highlighter NIF that loads portable grammar .wasm at runtime.",
       package: package(),

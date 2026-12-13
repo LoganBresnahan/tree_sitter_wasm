@@ -5,12 +5,13 @@ use std::iter;
 use std::ops::ControlFlow;
 use std::sync::{mpsc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use rustler::ResourceArc;
 use tree_sitter::{InputEdit, ParseOptions, ParseState, Point, Range, Tree};
 
 use crate::grammar::Grammar;
-use crate::{deep, Failed, Until};
+use crate::{Failed, Until};
 
 /// A text and its tree, never changed once made, so any number of callers read it at once.
 pub struct Parsed {
@@ -67,14 +68,15 @@ fn free_elsewhere(tree: Tree) {
 /// read again: `edit` finds that, so there is no edit to be given wrong. A tree by another
 /// grammar (its package replaced, say) is no use and is left aside. With `ranges`, only those
 /// bytes are read, as if the rest weren't there, and every node keeps its place in `source`.
-/// `small` is for a text that this thread's stack is enough for, however deep it is (`deep`).
+///
+/// The grammar's parser has to come free by `turn`, and from then on the parse has `limit`.
 pub fn parse(
     grammar: &ResourceArc<Grammar>,
     source: &[u8],
     after: Option<&Parsed>,
     ranges: Option<&[(usize, usize)]>,
-    small: bool,
-    until: Until,
+    turn: Until,
+    limit: Duration,
 ) -> Result<Parsed, Failed> {
     let included = included(source, ranges)?;
     let after = after.filter(|old| same(&old.grammar, grammar));
@@ -91,32 +93,22 @@ pub fn parse(
         tree
     });
 
-    let mut parser = grammar.parser(until).ok_or(Failed::Timeout)?;
+    let mut parser = grammar.parser(turn).ok_or(Failed::Busy)?;
+    let until = Until::after(limit);
     parser
         .set_included_ranges(&included)
         .map_err(|e| Failed::Said(format!("ranges: out of order at {}", e.0)))?;
 
-    let read = move || {
-        // Given back here, since to start it over lets go of what it read too.
-        let mut parser = parser;
-        let mut work = 0;
-        let mut on_progress = |_: &ParseState| -> ControlFlow<()> {
-            work += 1;
-            until.go_on()
-        };
-
-        let tree = parser.parse_with_options(
-            &mut |at, _| source.get(at..).unwrap_or_default(),
-            edited.as_ref(),
-            Some(ParseOptions::new().progress_callback(&mut on_progress)),
-        );
-        (tree, work)
+    let mut work = 0;
+    let mut on_progress = |_: &ParseState| -> ControlFlow<()> {
+        work += 1;
+        until.go_on()
     };
-    let (tree, work) = if small {
-        read()
-    } else {
-        deep::run(source.len() * deep::TEXT, read)?
-    };
+    let tree = parser.parse_with_options(
+        &mut |at, _| source.get(at..).unwrap_or_default(),
+        edited.as_ref(),
+        Some(ParseOptions::new().progress_callback(&mut on_progress)),
+    );
 
     match tree {
         Some(tree) => Ok(Parsed {

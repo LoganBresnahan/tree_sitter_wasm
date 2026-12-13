@@ -12,7 +12,7 @@ use crate::Until;
 
 /// A compiled, reusable grammar. The query and the language are read by any number of callers at
 /// once. Parsing changes the parser, so one call has it at a time and the others wait for it,
-/// each no longer than its own deadline (`parser`).
+/// each on its own thread and for as long as it was told to (`parser`).
 pub struct Grammar {
     pub language: Language,
     pub query: Query,
@@ -25,7 +25,7 @@ pub struct Grammar {
 impl rustler::Resource for Grammar {}
 
 impl Grammar {
-    /// The parser, once it is free, or `None` when `until` passes first, or had already.
+    /// The parser, once it is free, or `None` if it isn't by `until`.
     pub fn parser(&self, until: Until) -> Option<Lent<'_>> {
         let mut held = self
             .parser
@@ -33,7 +33,6 @@ impl Grammar {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         loop {
-            let left = until.left()?;
             if held.is_some() {
                 return Some(Lent {
                     grammar: self,
@@ -41,6 +40,7 @@ impl Grammar {
                 });
             }
 
+            let left = until.left()?;
             held = self
                 .back
                 .wait_timeout(held, left)

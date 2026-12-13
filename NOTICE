@@ -64,6 +64,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 -------------------------------------------------------------------------------
-Dependencies (the rustler Hex package, and the Rust crates in
-native/tree_sitter_wasm/Cargo.lock, among them tree-sitter and wasmtime) are not
-part of this tree; each keeps its own licence. A built NIF links those crates.
+native/tree_sitter_wasm/vendor/tree-sitter
+
+tree-sitter 0.26.9 (https://github.com/tree-sitter/tree-sitter) as published on
+crates.io, with one line changed in src/stack.c, marked `tree_sitter_wasm:`. The
+MIT License, Copyright (c) 2018 Max Brunsfeld: see its LICENSE. The headers in
+its src/unicode are ICU's: see src/unicode/LICENSE.
+
+-------------------------------------------------------------------------------
+Dependencies (the rustler Hex package, and the other Rust crates in
+native/tree_sitter_wasm/Cargo.lock, among them wasmtime) are not part of this
+tree; each keeps its own licence. A built NIF links those crates.

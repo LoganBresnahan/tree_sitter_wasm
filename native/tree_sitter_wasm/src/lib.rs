@@ -8,13 +8,14 @@
 //! - `grammar.rs`: a compiled grammar, the expensive step, done once (a `ResourceArc`);
 //! - `parse.rs`: a text's tree, from nothing or from the last version's;
 //! - `query.rs`: the spans and matches over some bytes of it;
-//! - `deep.rs`: a stack for a text nested as deep as it can be.
+//! - `aside.rs`: a thread for what takes long, with a stack for a text nested as deep as it can be.
 //!
-//! Every parse and every query has a deadline. Each is there twice, tried in turn
-//! (`TreeSitterWasm`): on a normal scheduler, which answers what is done within a millisecond and
-//! says the rest timed out, and then on a dirty one, with the caller's own deadline.
+//! No call keeps one of the VM's schedulers for long. A small parse or query is done there and
+//! then, if that takes less than a millisecond. The rest is done on a thread of its own: the call
+//! gives `started`, and the thread sends the caller the answer (`TreeSitterWasm` waits for it).
+//! Every parse and every query has a limit; a parse's begins when it has the grammar's parser.
 
-mod deep;
+mod aside;
 mod grammar;
 mod parse;
 mod query;
@@ -22,14 +23,15 @@ mod query;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
-use rustler::{Binary, Encoder, Env, ResourceArc, Term};
+use rustler::{Binary, Encoder, Env, Reference, ResourceArc, Term};
 
+use aside::{Answer, Held};
 use grammar::Grammar;
 use parse::Parsed;
 use query::{Found, Patterns};
 
 mod atoms {
-    rustler::atoms! { ok, error, timeout }
+    rustler::atoms! { ok, error, timeout, busy, system_limit, started }
 }
 
 /// When to give up, if ever.
@@ -37,7 +39,7 @@ mod atoms {
 pub struct Until(Option<Instant>);
 
 impl Until {
-    fn after(limit: Duration) -> Self {
+    pub fn after(limit: Duration) -> Self {
         Until(Instant::now().checked_add(limit))
     }
 
@@ -67,13 +69,25 @@ impl Until {
 
 pub enum Failed {
     Timeout,
+    /// The grammar's parser didn't come free in time.
+    Busy,
+    /// The system has no thread to give.
+    Limit,
     Said(String),
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Failed::Said(message)
+    }
 }
 
 impl Encoder for Failed {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         match self {
             Failed::Timeout => (atoms::error(), atoms::timeout()).encode(env),
+            Failed::Busy => (atoms::error(), atoms::busy()).encode(env),
+            Failed::Limit => (atoms::error(), atoms::system_limit()).encode(env),
             Failed::Said(message) => (atoms::error(), message).encode(env),
         }
     }
@@ -86,162 +100,163 @@ fn answer<'a>(env: Env<'a>, result: Result<impl Encoder, Failed>) -> Term<'a> {
     }
 }
 
+/// What a normal scheduler is given, and how many bytes are few enough to try there: a parse takes
+/// 100 to 300 ns a byte, a query about 60.
+const QUICK: Duration = Duration::from_millis(1);
+const FEW_PARSED: usize = 2_048;
+const FEW_ASKED: usize = 16_384;
+
+/// Do `what` here with the limits `few`, if there is little enough of it for that, and what doesn't
+/// get done so on a thread with the limits that `all` gives then, if there is any time left, and a
+/// stack of `size` bytes and a little more.
+fn within<'a, Limits: Send + 'static>(
+    env: Env<'a>,
+    reference: Reference<'a>,
+    few: Option<Limits>,
+    all: impl FnOnce() -> Option<Limits>,
+    size: usize,
+    what: impl for<'b> Fn(Env<'b>, Limits) -> Answer<'b> + Send + 'static,
+) -> Term<'a> {
+    if let Some(few) = few {
+        let start = Instant::now();
+        let done = aside::caught(|| what(env, few));
+
+        // Tell the scheduler how much of a time slice (a millisecond) that took, so the caller's
+        // process gives way as it would have for as much Elixir.
+        let percent = (start.elapsed().as_micros() / 10).clamp(1, 100) as i32;
+        rustler::schedule::consume_timeslice(env, percent);
+
+        if !matches!(done, Err(Failed::Timeout | Failed::Busy)) {
+            return answer(env, done);
+        }
+    }
+
+    // Out of time: a thread would only say so later.
+    let Some(all) = all() else {
+        return Failed::Timeout.encode(env);
+    };
+    aside::start(env, reference, size, move |env| what(env, all))
+}
+
 /// `cache_dir` (an absolute path, or `""` for none) keeps compiled grammars on disk, so a later
 /// load of the same `.wasm` skips compiling it.
-#[rustler::nif(schedule = "DirtyCpu", name = "load_grammar_nif")]
+#[rustler::nif(name = "load_grammar_nif")]
 fn load_grammar<'a>(
     env: Env<'a>,
+    reference: Reference<'a>,
     grammar: Binary<'a>,
     name: String,
     scm: String,
     cache_dir: String,
 ) -> Term<'a> {
-    let wasm = grammar.as_slice();
-    let grammar = deep::run(scm.len() * deep::QUERY, || {
-        grammar::build(wasm, &name, &scm, &cache_dir)
-    });
-    answer(env, said(grammar).map(ResourceArc::new))
+    let wasm = Held::new(grammar);
+    aside::start(env, reference, scm.len() * aside::QUERY, move |env| {
+        let grammar = wasm.read(|wasm| grammar::build(wasm, &name, &scm, &cache_dir))?;
+        Ok(ResourceArc::new(grammar).encode(env))
+    })
 }
 
-#[rustler::nif(schedule = "DirtyCpu", name = "load_query_nif")]
-fn load_query(env: Env<'_>, grammar: ResourceArc<Grammar>, scm: String) -> Term<'_> {
-    let language = &grammar.language;
-    let query = deep::run(scm.len() * deep::QUERY, || grammar::query(language, &scm));
-    let patterns = said(query).map(|query| Patterns { query, grammar });
-    answer(env, patterns.map(ResourceArc::new))
-}
-
-fn said<T>(made: Result<Result<T, String>, Failed>) -> Result<T, Failed> {
-    made?.map_err(Failed::Said)
+#[rustler::nif(name = "load_query_nif")]
+fn load_query<'a>(
+    env: Env<'a>,
+    reference: Reference<'a>,
+    grammar: ResourceArc<Grammar>,
+    scm: String,
+) -> Term<'a> {
+    aside::start(env, reference, scm.len() * aside::QUERY, move |env| {
+        let query = grammar::query(&grammar.language, &scm)?;
+        Ok(ResourceArc::new(Patterns { query, grammar }).encode(env))
+    })
 }
 
 type Ranges = Option<Vec<(usize, usize)>>;
 
+#[rustler::nif(name = "parse_nif")]
 fn parse<'a>(
     env: Env<'a>,
+    reference: Reference<'a>,
     grammar: ResourceArc<Grammar>,
     source: Binary<'a>,
     after: Option<ResourceArc<Parsed>>,
     ranges: Ranges,
-    small: bool,
-    until: Until,
+    (limit_ms, wait_ms): (u64, Option<u64>),
 ) -> Term<'a> {
-    let (after, ranges) = (after.as_deref(), ranges.as_deref());
-    let parsed = parse::parse(&grammar, source.as_slice(), after, ranges, small, until);
-    answer(env, parsed.map(ResourceArc::new))
-}
-
-#[rustler::nif(name = "parse_quick")]
-fn parse_quick<'a>(
-    env: Env<'a>,
-    grammar: ResourceArc<Grammar>,
-    source: Binary<'a>,
-    after: Option<ResourceArc<Parsed>>,
-    ranges: Ranges,
-    limit_ms: u64,
-) -> Term<'a> {
+    // No time at all isn't worth waiting for.
+    if limit_ms == 0 {
+        return Failed::Timeout.encode(env);
+    }
+    let limit = Duration::from_millis(limit_ms);
+    let wait = wait_ms.map_or(Duration::MAX, Duration::from_millis);
     // The earlier text counts too: what is gone from it is taken out of its tree node by node.
     let before = after.as_ref().map_or(0, |old| old.source.len());
     let few = source.len().max(before) <= FEW_PARSED;
-    quickly(env, few, limit_ms, |until| {
-        parse(env, grammar, source, after, ranges, true, until)
+    // Here it doesn't wait for the parser.
+    let few = few.then(|| (Until::after(Duration::ZERO), QUICK.min(limit)));
+    let turn = Until::after(wait);
+    let all = || Some((turn, limit));
+    let size = source.len() * aside::TEXT;
+    let source = Held::new(source);
+
+    within(env, reference, few, all, size, move |env, (turn, limit)| {
+        let (after, ranges) = (after.as_deref(), ranges.as_deref());
+        let parsed =
+            source.read(|source| parse::parse(&grammar, source, after, ranges, turn, limit))?;
+        Ok(ResourceArc::new(parsed).encode(env))
     })
 }
 
-#[rustler::nif(schedule = "DirtyCpu", name = "parse_dirty")]
-fn parse_dirty<'a>(
+/// How long a query about `ranges` has: here, if it is about few enough bytes, and on a thread.
+fn limits(parsed: &Parsed, ranges: &Ranges, limit_ms: u64) -> (Option<Until>, Until) {
+    let asked: usize = match ranges {
+        None => parsed.source.len(),
+        Some(ranges) => ranges
+            .iter()
+            .map(|(from, to)| to.saturating_sub(*from))
+            .sum(),
+    };
+    let limit = Duration::from_millis(limit_ms);
+    let few = (asked <= FEW_ASKED).then(|| Until::after(QUICK.min(limit)));
+    (few, Until::after(limit))
+}
+
+#[rustler::nif(name = "spans_nif")]
+fn spans<'a>(
     env: Env<'a>,
-    grammar: ResourceArc<Grammar>,
-    source: Binary<'a>,
-    after: Option<ResourceArc<Parsed>>,
+    reference: Reference<'a>,
+    parsed: ResourceArc<Parsed>,
     ranges: Ranges,
     limit_ms: u64,
 ) -> Term<'a> {
-    parse(env, grammar, source, after, ranges, false, limit(limit_ms))
-}
-
-fn spans(env: Env<'_>, parsed: ResourceArc<Parsed>, ranges: Ranges, until: Until) -> Term<'_> {
-    let found = query::captures(&parsed, ranges.as_deref(), until);
-    let names = names(env, &parsed.grammar.query);
-    answer(env, found.map(|found| named(env, &names, &found)))
-}
-
-#[rustler::nif(name = "spans_quick")]
-fn spans_quick(
-    env: Env<'_>,
-    parsed: ResourceArc<Parsed>,
-    ranges: Ranges,
-    limit_ms: u64,
-) -> Term<'_> {
-    let few = asked(&parsed, &ranges) <= FEW_ASKED;
-    quickly(env, few, limit_ms, |until| {
-        spans(env, parsed, ranges, until)
+    let (few, all) = limits(&parsed, &ranges, limit_ms);
+    let all = || all.left().map(|_| all);
+    within(env, reference, few, all, 0, move |env, until| {
+        let found = query::captures(&parsed, ranges.as_deref(), until)?;
+        let names = names(env, &parsed.grammar.query);
+        Ok(named(env, &names, &found).encode(env))
     })
 }
 
-#[rustler::nif(schedule = "DirtyCpu", name = "spans_dirty")]
-fn spans_dirty(
-    env: Env<'_>,
-    parsed: ResourceArc<Parsed>,
-    ranges: Ranges,
-    limit_ms: u64,
-) -> Term<'_> {
-    spans(env, parsed, ranges, limit(limit_ms))
-}
-
-fn matches(
-    env: Env<'_>,
+#[rustler::nif(name = "matches_nif")]
+fn matches<'a>(
+    env: Env<'a>,
+    reference: Reference<'a>,
     parsed: ResourceArc<Parsed>,
     patterns: ResourceArc<Patterns>,
     ranges: Ranges,
-    until: Until,
-) -> Term<'_> {
+    limit_ms: u64,
+) -> Term<'a> {
     if !parse::same(&parsed.grammar, &patterns.grammar) {
         return Failed::Said("query: it is for another grammar than the tree's".into()).encode(env);
     }
 
-    let found = query::matches(&parsed, &patterns.query, ranges.as_deref(), until);
-    let names = names(env, &patterns.query);
-    let each = |one: &Vec<Found>| named(env, &names, one);
-    answer(
-        env,
-        found.map(|found| found.iter().map(each).collect::<Vec<_>>()),
-    )
-}
-
-#[rustler::nif(name = "matches_quick")]
-fn matches_quick(
-    env: Env<'_>,
-    parsed: ResourceArc<Parsed>,
-    patterns: ResourceArc<Patterns>,
-    ranges: Ranges,
-    limit_ms: u64,
-) -> Term<'_> {
-    let few = asked(&parsed, &ranges) <= FEW_ASKED;
-    quickly(env, few, limit_ms, |until| {
-        matches(env, parsed, patterns, ranges, until)
+    let (few, all) = limits(&parsed, &ranges, limit_ms);
+    let all = || all.left().map(|_| all);
+    within(env, reference, few, all, 0, move |env, until| {
+        let found = query::matches(&parsed, &patterns.query, ranges.as_deref(), until)?;
+        let names = names(env, &patterns.query);
+        let each = found.iter().map(|one| named(env, &names, one));
+        Ok(each.collect::<Vec<_>>().encode(env))
     })
-}
-
-#[rustler::nif(schedule = "DirtyCpu", name = "matches_dirty")]
-fn matches_dirty(
-    env: Env<'_>,
-    parsed: ResourceArc<Parsed>,
-    patterns: ResourceArc<Patterns>,
-    ranges: Ranges,
-    limit_ms: u64,
-) -> Term<'_> {
-    matches(env, parsed, patterns, ranges, limit(limit_ms))
-}
-
-#[rustler::nif]
-fn work(parsed: ResourceArc<Parsed>) -> usize {
-    parsed.work
-}
-
-#[rustler::nif(name = "error_nif")]
-fn error(parsed: ResourceArc<Parsed>) -> bool {
-    parsed.tree().root_node().has_error()
 }
 
 /// A query's capture names as terms, made once for a call: every span of one name shares it.
@@ -260,45 +275,19 @@ fn named<'a>(env: Env<'a>, names: &[Term<'a>], found: &[Found]) -> Vec<Term<'a>>
         .collect()
 }
 
-/// What a normal scheduler is given, and how many bytes are few enough to try there: a parse takes
-/// 100 to 300 ns a byte, a query about 60.
-const QUICK: Duration = Duration::from_millis(1);
-const FEW_PARSED: usize = 2_048;
-const FEW_ASKED: usize = 16_384;
-
-fn limit(ms: u64) -> Until {
-    Until::after(Duration::from_millis(ms))
+#[rustler::nif]
+fn work(parsed: ResourceArc<Parsed>) -> usize {
+    parsed.work
 }
 
-/// How many bytes a query is asked about.
-fn asked(parsed: &Parsed, ranges: &Ranges) -> usize {
-    match ranges {
-        None => parsed.source.len(),
-        Some(ranges) => ranges
-            .iter()
-            .map(|(from, to)| to.saturating_sub(*from))
-            .sum(),
-    }
+#[rustler::nif(name = "error_nif")]
+fn error(parsed: ResourceArc<Parsed>) -> bool {
+    parsed.tree().root_node().has_error()
 }
 
-/// Do `what` on a normal scheduler, if there is `few` enough to do for that, and tell it how much
-/// of a time slice (a millisecond) it took, so the caller's process gives way as it would have for
-/// as much Elixir.
-fn quickly<'a>(
-    env: Env<'a>,
-    few: bool,
-    limit_ms: u64,
-    what: impl FnOnce(Until) -> Term<'a>,
-) -> Term<'a> {
-    if !few {
-        return Failed::Timeout.encode(env);
-    }
-
-    let start = Instant::now();
-    let term = what(Until::after(QUICK.min(Duration::from_millis(limit_ms))));
-    let percent = (start.elapsed().as_micros() / 10).clamp(1, 100) as i32;
-    rustler::schedule::consume_timeslice(env, percent);
-    term
+fn load(_env: Env, _info: Term) -> bool {
+    aside::keep_panics();
+    true
 }
 
-rustler::init!("Elixir.TreeSitterWasm");
+rustler::init!("Elixir.TreeSitterWasm", load = load);

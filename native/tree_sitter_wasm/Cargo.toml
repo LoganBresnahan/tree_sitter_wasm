@@ -1,6 +1,6 @@
 [package]
 name = "tree_sitter_wasm"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -20,6 +20,13 @@ tree-sitter = { version = "=0.26.9", features = ["wasm"] }
 # makes this one crate; the version must stay the one tree-sitter pins.
 wasmtime = { version = "=36.0.10", default-features = false, features = ["cache"] }
 streaming-iterator = "0.1"
+
+# tree-sitter as published, with one line changed in src/stack.c (marked `tree_sitter_wasm:`): how
+# many ways of reading a text it takes to the end. Its newest, 0.27.2, has the same line. To take
+# another version, put the published crate in its place and change the line again; a test fails
+# without it ("a text that can be read in thousands of ways").
+[patch.crates-io]
+tree-sitter = { path = "vendor/tree-sitter" }
 
 # Rustler builds the NIF with this profile. Stripped, it is 14.5 MB instead of 18.7 MB; a panic
 # still reaches Elixir as an error, only without symbol names in its backtrace.
