@@ -1,0 +1,62 @@
+# The tests on every push, on each system geex ships this library for: its code is native, and so is
+# what wasmtime makes of a grammar. Branches only: a version's tag names a commit already run here.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a branch cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+
+      # The versions geex ships. By its commit, because a tag can be moved.
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "28.1.1"
+          elixir-version: "1.20.5"
+          version-type: strict
+
+      - name: Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      # wasmtime is most of a cold build. Another Rust compiles it again, so it is in the key.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/tree_sitter_wasm/target
+          key: cargo-${{ matrix.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('native/tree_sitter_wasm/Cargo.lock') }}
+
+      - name: Compile
+        run: |
+          mix deps.get --check-locked
+          mix compile --warnings-as-errors
+
+      - name: Test
+        run: mix test --warnings-as-errors
