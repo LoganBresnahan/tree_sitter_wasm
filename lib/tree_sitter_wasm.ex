@@ -134,6 +134,9 @@ defmodule TreeSitterWasm do
     which parses one text at a time. With a grammar that has locals, they are worked out within it
     too, after the parse, for the whole text: if they don't fit, the parse is `{:error, :timeout}`,
     never a tree without them.
+  * `:locals` — `false` for a tree without locals, as with a grammar that has none (`true`). They
+    cost about a query of the whole text with each parse, after an edit too: a caller can leave
+    them out of a text too big for that, say.
   * `:wait_ms` — how long to wait for that (`:infinity`). With 0 it takes the parser only if no
     other text has it.
 
@@ -147,7 +150,7 @@ defmodule TreeSitterWasm do
     ranges = Keyword.get(opts, :ranges)
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
     wait_ms = Keyword.get(opts, :wait_ms, :infinity)
-    limits = {timeout_ms, if(wait_ms != :infinity, do: wait_ms)}
+    limits = {timeout_ms, if(wait_ms != :infinity, do: wait_ms), Keyword.get(opts, :locals, true)}
 
     answer(&parse_nif(&1, grammar, source, last, ranges, limits))
   end
@@ -206,7 +209,9 @@ defmodule TreeSitterWasm do
   the definition at those bytes. A reference that resolved to nothing isn't there. `nil` for a
   tree whose grammar has no locals.
 
-  The table is the tree's, worked out when it was parsed: this only reads it.
+  The table is the tree's, worked out when it was parsed: this only reads it, all of it, on the
+  calling scheduler, whatever `ranges` asks: it is for tests and for looking a tree over, not for
+  each frame (about 40 ms for 400,000 locals). `spans/3` is what draws them.
   """
   @spec locals(tree(), [range()] | :all) :: [local()] | nil
   def locals(tree, ranges \\ :all), do: locals_nif(tree, if(ranges != :all, do: ranges))

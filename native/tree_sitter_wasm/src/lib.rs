@@ -183,7 +183,7 @@ fn parse<'a>(
     source: Binary<'a>,
     after: Option<ResourceArc<Parsed>>,
     ranges: Ranges,
-    (limit_ms, wait_ms): (u64, Option<u64>),
+    (limit_ms, wait_ms, locals): (u64, Option<u64>, bool),
 ) -> Term<'a> {
     // No time at all isn't worth waiting for.
     if limit_ms == 0 {
@@ -203,8 +203,8 @@ fn parse<'a>(
 
     within(env, reference, few, all, size, move |env, (turn, limit)| {
         let (after, ranges) = (after.as_deref(), ranges.as_deref());
-        let parsed =
-            source.read(|source| parse::parse(&grammar, source, after, ranges, turn, limit))?;
+        let parsed = source
+            .read(|source| parse::parse(&grammar, source, after, ranges, (turn, limit), locals))?;
         Ok(ResourceArc::new(parsed).encode(env))
     })
 }

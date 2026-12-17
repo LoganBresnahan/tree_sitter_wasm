@@ -54,7 +54,16 @@ only what changed:
   0.26.9, rule for rule). `spans/3` leaves out, for a local, the captures of a
   pattern marked `#is-not? local` (Ruby's "an identifier is a method call"), and
   gives a reference its definition's captures, so a parameter's uses look like
-  the parameter. `locals/2` says what the locals are.
+  the parameter. `locals/2` says what the locals are, for tests and for looking
+  a tree over: it reads the whole table, wherever it is asked about.
+
+  Two of upstream's rules aren't followed, and neither changes anything in the
+  four grammars geex's catalog has locals for (0 cases in 1.06 M highlighted
+  nodes of real files): upstream doesn't check a local's *first* capture for
+  `#is-not? local`, only those after it, so a local whose captures are all
+  marked keeps the first, where here it has none; and upstream ties a node's
+  locals to its captures only while they come in a row, so another node's
+  capture between them makes it no local there, where here it is one.
 
   They are worked out for all of the text when it is parsed, inside the same
   call, within the same limit, after the parser is given back: a definition at
@@ -63,7 +72,8 @@ only what changed:
   the whole text costs: 12 ms for `lodash.js` (546 KB) and 88 ms for 2.3 MB of
   JavaScript, beside a reparse of 0.6 and 2.6 ms; 22 ms for 400 KB of Ruby. If
   they don't fit the limit the parse is `{:error, :timeout}`, never a tree
-  without them. A reference's definition is looked up once in the tree's life,
+  without them; `parse(grammar, text, locals: false)` leaves them out, for a
+  text too big to pay that on every edit. A reference's definition is looked up once in the tree's life,
   those near each other in one query: a screen of 5,000 references to
   definitions far above costs its first `spans/3` 14 ms.
 

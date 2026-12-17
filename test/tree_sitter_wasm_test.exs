@@ -850,6 +850,8 @@ defmodule TreeSitterWasmTest do
 
     test "a definition with no capture makes its references no locals" do
       # The key's only capture is the marked one, which a local doesn't have: it has no highlight.
+      # Upstream's highlighter differs here (README): it doesn't check a local's first capture, so
+      # it draws the key `special`, and the reference `special` as a local.
       highlights = "((string) @special (#is-not? local))\n"
       text = ~s({"a": 0, "x": "a"})
       spans = spans!(parse!(local!(highlights), text))
@@ -857,6 +859,23 @@ defmodule TreeSitterWasmTest do
       assert {14, 17, {1, 4}} in locals!(text, local!(highlights))
       assert at(spans, text, ~s("a")) == []
       assert at(spans, text, ~s("a"), 1) == ["special"]
+    end
+
+    test "locals: false gives a tree without them, coloured as by a grammar without locals" do
+      text = ~s({"a": 0, "x": "a"})
+      assert {:ok, tree} = TreeSitterWasm.parse(local!(), text, locals: false)
+      assert TreeSitterWasm.locals(tree) == nil
+      {:ok, plain} = TreeSitterWasm.load_grammar(@wasm, "json", @highlights)
+      assert spans!(tree) == spans!(parse!(plain, text))
+      refute spans!(tree) == spans!(parse!(local!(), text))
+
+      # And after an edit, from a tree with them: the flag is the parse's own.
+      with = parse!(local!(), text)
+
+      assert {:ok, again} =
+               TreeSitterWasm.parse(local!(), text <> " ", after: with, locals: false)
+
+      assert TreeSitterWasm.locals(again) == nil
     end
 
     test "a reference with no capture of its own isn't given its definition's" do

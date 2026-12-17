@@ -77,18 +77,19 @@ fn free_elsewhere(tree: Tree) {
 /// bytes are read, as if the rest weren't there, and every node keeps its place in `source`.
 ///
 /// The grammar's parser has to come free by `turn`, and from then on the parse has `limit`. With a
-/// grammar that has locals they are worked out within the same limit, once the parser is given
-/// back: all of them, or `Failed::Timeout`, never a tree without them.
+/// grammar that has locals, and `locals`, they are worked out within the same limit, once the
+/// parser is given back: all of them, or `Failed::Timeout`, never a tree without them. Without
+/// `locals` the tree has none, as with a grammar that has no locals query.
 pub fn parse(
     grammar: &ResourceArc<Grammar>,
     source: &[u8],
     after: Option<&Parsed>,
     ranges: Option<&[(usize, usize)]>,
-    turn: Until,
-    limit: Duration,
+    (turn, limit): (Until, Duration),
+    locals: bool,
 ) -> Result<Parsed, Failed> {
     let (mut parsed, until) = read(grammar, source, after, ranges, turn, limit)?;
-    if let Some(query) = &grammar.locals {
+    if let Some(query) = grammar.locals.as_ref().filter(|_| locals) {
         parsed.locals = Some(locals::work_out(&parsed, query, until)?);
     }
     Ok(parsed)
