@@ -63,7 +63,16 @@ only what changed:
   `#is-not? local`, only those after it, so a local whose captures are all
   marked keeps the first, where here it has none; and upstream ties a node's
   locals to its captures only while they come in a row, so another node's
-  capture between them makes it no local there, where here it is one.
+  capture between them makes it no local there, where here it is one. And the
+  captures are taken by the byte they start at, then by pattern, which is close
+  to the order tree-sitter's cursor gives them but not the same: a later
+  pattern's capture can come out before an earlier pattern's capture of a node
+  inside it, at the same byte, once the later one's match is finished while the
+  earlier one's has captured nothing yet. Only there can the walks differ: when
+  one of the two is a scope, for instance, it opens before the other capture in
+  one walk and after it in the other. There is no such case in those four
+  grammars' locals, geex's additions to them included: 0 differences over the
+  verifier's 1,758 files.
 
   They are worked out for all of the text when it is parsed, inside the same
   call, within the same limit, after the parser is given back: a definition at

@@ -122,8 +122,13 @@ pub fn work_out(parsed: &Parsed, locals: &Locals, until: Until) -> Result<Table,
         }
     })?;
 
-    // tree-sitter's order: by start, then by pattern; of one pattern at one byte, the outer node
-    // first. A node found twice by one pattern (a match over two places) is once.
+    // About tree-sitter's order: by start, then by pattern; of one pattern at one byte, the outer node
+    // first. tree-sitter's `captures()` is close to that, not the same: it gives a finished match's
+    // capture once no unfinished match has an earlier one, and a match with no capture yet doesn't
+    // count, so a later pattern's capture can come before an earlier one's capture of a node inside
+    // it at the same byte. Only there can the walks differ: when one of the two is a scope, for
+    // instance, it opens before the other capture in one walk and after it in the other. A node
+    // found twice by one pattern (a match over two places) is once.
     events.sort_by_key(|e| (e.start, e.pattern, Reverse(e.end), e.inside, e.id));
     events.dedup_by(|a, b| a.id == b.id && a.pattern == b.pattern && a.what == b.what);
 
