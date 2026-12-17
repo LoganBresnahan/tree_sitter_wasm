@@ -284,6 +284,11 @@ fn work(parsed: ResourceArc<Parsed>) -> usize {
     parsed.work
 }
 
+#[rustler::nif]
+fn query_work(parsed: ResourceArc<Parsed>) -> usize {
+    parsed.queried.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A tree's locals over `ranges` (the whole text for `None`), in the order they start:
 /// `{from, to, :definition}`, or `{from, to, {def_from, def_to}}` for a reference that resolved.
 /// `nil` for a tree whose grammar has no locals. Only a table already worked out is read: no

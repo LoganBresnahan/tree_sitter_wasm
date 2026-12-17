@@ -232,6 +232,16 @@ defmodule TreeSitterWasm do
   @spec work(tree()) :: non_neg_integer()
   def work(_tree), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc """
+  How much querying the tree has taken so far, `spans/3` and `matches/4` and the locals when it was
+  made: how often a query asked whether to go on, which its cursor does every hundred steps and the
+  loop over its matches after each. As `work/1` is for a parse, it is the same for the same calls
+  whatever else the machine does, but for how far a deadline lets one go, so a test can hold a
+  deadline to it.
+  """
+  @spec query_work(tree()) :: non_neg_integer()
+  def query_work(_tree), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "Whether the tree has a syntax error in it."
   @spec error?(tree()) :: boolean()
   def error?(tree), do: error_nif(tree)

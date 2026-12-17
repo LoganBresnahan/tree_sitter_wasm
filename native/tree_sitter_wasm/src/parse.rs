@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::ops::ControlFlow;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -23,6 +24,11 @@ pub struct Parsed {
     /// What making the tree took: how often the parser stopped to ask whether to go on, which it
     /// does every hundred steps. The same for the same parse, whatever else the machine is doing.
     pub work: usize,
+    /// What the queries over it have taken so far: how often one asked whether to go on, which its
+    /// cursor does every hundred steps, and the loop over its matches after each. What a query
+    /// does by a deadline is the same for the same tree, whatever else the machine is doing, but
+    /// for how much of it the deadline lets it do.
+    pub queried: AtomicUsize,
     /// Its locals, if its grammar has a locals query (geex's ADR-0061).
     pub locals: Option<Table>,
     /// The highlights of each definition looked up so far (`query::captures`), by its node's id:
@@ -143,6 +149,7 @@ fn read(
                 source: source.to_vec(),
                 grammar: grammar.clone(),
                 work,
+                queried: AtomicUsize::new(0),
                 locals: None,
                 known: Mutex::new(HashMap::new()),
             },

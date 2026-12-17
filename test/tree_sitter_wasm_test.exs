@@ -576,13 +576,15 @@ defmodule TreeSitterWasmTest do
       end
     end
 
-    # It takes what it was given then, not what all of it would. The array in the second may still
-    # be a match until the text's end: every number waited for that, with no look at the clock.
+    # It does what it was given time for, not all of it: counted in the work the query did
+    # (`query_work/1`), never by the clock, which also counts a wait for a thread. The array in the
+    # second may still be a match until the text's end: every number waited for that, with no look
+    # at the clock.
     test "holds where nothing is found, and where a match begun earlier is still open" do
       for scm <- ["(null) @none", "((array) @a . (null))\n(number) @n"] do
         tree = parse!(grammar!(scm), "[" <> String.duplicate("1,", 300_000) <> "1]")
         assert {:error, :timeout} = TreeSitterWasm.spans(tree, :all, 1)
-        assert least(tree, 1) * 4 < least(tree, 60_000)
+        assert queried(tree, 1) * 4 < queried(tree, 60_000)
       end
     end
 
@@ -595,14 +597,21 @@ defmodule TreeSitterWasmTest do
         [open, close] = for bracket <- ["[", "]"], do: String.duplicate(bracket, 60_000)
         tree = parse!(g, "[" <> String.duplicate("null,", before) <> open <> close <> "]")
         assert {:error, :timeout} = TreeSitterWasm.spans(tree, :all, 1)
-        assert least(tree, 1) * 4 < least(tree, 60_000)
+        assert queried(tree, 1) * 4 < queried(tree, 60_000)
       end
     end
 
-    # How long every span of it takes within `limit`, at the least of a few times.
-    defp least(tree, limit) do
-      look = fn -> TreeSitterWasm.spans(tree, :all, limit) end
-      Enum.min(for _ <- 1..5, do: elem(:timer.tc(look), 0))
+    # The work one `spans/3` of all of `tree` did by `limit`, at the most of a few times, so a
+    # deadline that slipped once is seen; by 60 s, all of it.
+    defp queried(tree, limit) do
+      Enum.max(
+        for _ <- 1..5 do
+          before = TreeSitterWasm.query_work(tree)
+          result = TreeSitterWasm.spans(tree, :all, limit)
+          if limit == 60_000, do: assert({:ok, _} = result)
+          TreeSitterWasm.query_work(tree) - before
+        end
+      )
     end
 
     # What is too much for a normal scheduler's millisecond is done on a thread.

@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 
 use rustler::{Resource, ResourceArc};
 use streaming_iterator::StreamingIterator;
@@ -246,7 +247,11 @@ pub fn ask(
                 cursor.set_max_start_depth(Some(0));
             }
 
-            let mut on_progress = |_: &QueryCursorState| until.go_on();
+            let asks = || parsed.queried.fetch_add(1, Ordering::Relaxed);
+            let mut on_progress = |_: &QueryCursorState| {
+                asks();
+                until.go_on()
+            };
             let mut matches = cursor.matches_with_options(
                 query,
                 place.node,
@@ -254,7 +259,10 @@ pub fn ask(
                 QueryCursorOptions::new().progress_callback(&mut on_progress),
             );
 
-            while !until.passed() {
+            while {
+                asks();
+                !until.passed()
+            } {
                 match matches.next() {
                     Some(one) => take(one, &asked),
                     None => break,
