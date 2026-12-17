@@ -1,9 +1,9 @@
 //! A text's syntax tree, made from nothing or from the tree of an earlier version of the text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::ops::ControlFlow;
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use rustler::ResourceArc;
 use tree_sitter::{InputEdit, ParseOptions, ParseState, Point, Range, Tree};
 
 use crate::grammar::Grammar;
+use crate::locals::{self, Table};
 use crate::{Failed, Until};
 
 /// A text and its tree, never changed once made, so any number of callers read it at once.
@@ -22,6 +23,12 @@ pub struct Parsed {
     /// What making the tree took: how often the parser stopped to ask whether to go on, which it
     /// does every hundred steps. The same for the same parse, whatever else the machine is doing.
     pub work: usize,
+    /// Its locals, if its grammar has a locals query (geex's ADR-0061).
+    pub locals: Option<Table>,
+    /// The highlights of each definition looked up so far (`query::captures`), by its node's id:
+    /// each capture's pattern and name, those marked `#is-not? local` left out. Held only to read or
+    /// add one, never while one is looked up.
+    pub known: Mutex<HashMap<usize, Vec<(usize, u32)>>>,
 }
 
 #[rustler::resource_impl]
@@ -69,7 +76,9 @@ fn free_elsewhere(tree: Tree) {
 /// grammar (its package replaced, say) is no use and is left aside. With `ranges`, only those
 /// bytes are read, as if the rest weren't there, and every node keeps its place in `source`.
 ///
-/// The grammar's parser has to come free by `turn`, and from then on the parse has `limit`.
+/// The grammar's parser has to come free by `turn`, and from then on the parse has `limit`. With a
+/// grammar that has locals they are worked out within the same limit, once the parser is given
+/// back: all of them, or `Failed::Timeout`, never a tree without them.
 pub fn parse(
     grammar: &ResourceArc<Grammar>,
     source: &[u8],
@@ -78,6 +87,22 @@ pub fn parse(
     turn: Until,
     limit: Duration,
 ) -> Result<Parsed, Failed> {
+    let (mut parsed, until) = read(grammar, source, after, ranges, turn, limit)?;
+    if let Some(query) = &grammar.locals {
+        parsed.locals = Some(locals::work_out(&parsed, query, until)?);
+    }
+    Ok(parsed)
+}
+
+/// The tree, and when the limit is over. The parser is given back on the way out.
+fn read(
+    grammar: &ResourceArc<Grammar>,
+    source: &[u8],
+    after: Option<&Parsed>,
+    ranges: Option<&[(usize, usize)]>,
+    turn: Until,
+    limit: Duration,
+) -> Result<(Parsed, Until), Failed> {
     let included = included(source, ranges)?;
     let after = after.filter(|old| same(&old.grammar, grammar));
 
@@ -111,12 +136,17 @@ pub fn parse(
     );
 
     match tree {
-        Some(tree) => Ok(Parsed {
-            tree: Some(tree),
-            source: source.to_vec(),
-            grammar: grammar.clone(),
-            work,
-        }),
+        Some(tree) => Ok((
+            Parsed {
+                tree: Some(tree),
+                source: source.to_vec(),
+                grammar: grammar.clone(),
+                work,
+                locals: None,
+                known: Mutex::new(HashMap::new()),
+            },
+            until,
+        )),
         None if until.passed() => Err(Failed::Timeout),
         None => Err(Failed::Said("parse returned None".into())),
     }

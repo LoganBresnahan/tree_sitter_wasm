@@ -48,6 +48,25 @@ only what changed:
 - **`load_query/2`** and **`matches/4`** ask a query of your own, such as one that
   finds the other languages in a text. Each match comes whole.
 
+- **Locals.** `load_grammar(wasm, name, scm, locals: locals_scm)` loads the
+  grammar's `locals.scm` too. Each tree then knows which of its names are local,
+  worked out as tree-sitter's own highlighter does it (`tree-sitter-highlight`
+  0.26.9, rule for rule). `spans/3` leaves out, for a local, the captures of a
+  pattern marked `#is-not? local` (Ruby's "an identifier is a method call"), and
+  gives a reference its definition's captures, so a parameter's uses look like
+  the parameter. `locals/2` says what the locals are.
+
+  They are worked out for all of the text when it is parsed, inside the same
+  call, within the same limit, after the parser is given back: a definition at
+  the top of a file changes the colour of every use below, so they are never
+  carried over from the tree before. That is about what asking a query about
+  the whole text costs: 12 ms for `lodash.js` (546 KB) and 88 ms for 2.3 MB of
+  JavaScript, beside a reparse of 0.6 and 2.6 ms; 22 ms for 400 KB of Ruby. If
+  they don't fit the limit the parse is `{:error, :timeout}`, never a tree
+  without them. A reference's definition is looked up once in the tree's life,
+  those near each other in one query: a screen of 5,000 references to
+  definitions far above costs its first `spans/3` 14 ms.
+
 What that saves, measured on 8 cores:
 
 | text | parsed whole | after a one-character edit | spans of it all | of 3,000 bytes |

@@ -8,6 +8,7 @@
 //! - `grammar.rs`: a compiled grammar, the expensive step, done once (a `ResourceArc`);
 //! - `parse.rs`: a text's tree, from nothing or from the last version's;
 //! - `query.rs`: the spans and matches over some bytes of it;
+//! - `locals.rs`: which names in it are local, from the grammar's `locals.scm` (geex's ADR-0061);
 //! - `aside.rs`: a thread for what takes long, with a stack for a text nested as deep as it can be.
 //!
 //! No call keeps one of the VM's schedulers for long. A small parse or query is done there and
@@ -17,6 +18,7 @@
 
 mod aside;
 mod grammar;
+mod locals;
 mod parse;
 mod query;
 
@@ -31,7 +33,7 @@ use parse::Parsed;
 use query::{Found, Patterns};
 
 mod atoms {
-    rustler::atoms! { ok, error, timeout, busy, system_limit, started }
+    rustler::atoms! { ok, error, timeout, busy, system_limit, started, definition }
 }
 
 /// When to give up, if ever.
@@ -139,19 +141,21 @@ fn within<'a, Limits: Send + 'static>(
 }
 
 /// `cache_dir` (an absolute path, or `""` for none) keeps compiled grammars on disk, so a later
-/// load of the same `.wasm` skips compiling it.
+/// load of the same `.wasm` skips compiling it. `locals` is the grammar's `locals.scm`, if any.
 #[rustler::nif(name = "load_grammar_nif")]
 fn load_grammar<'a>(
     env: Env<'a>,
     reference: Reference<'a>,
     grammar: Binary<'a>,
     name: String,
-    scm: String,
+    (scm, locals): (String, Option<String>),
     cache_dir: String,
 ) -> Term<'a> {
     let wasm = Held::new(grammar);
-    aside::start(env, reference, scm.len() * aside::QUERY, move |env| {
-        let grammar = wasm.read(|wasm| grammar::build(wasm, &name, &scm, &cache_dir))?;
+    let size = (scm.len() + locals.as_ref().map_or(0, String::len)) * aside::QUERY;
+    aside::start(env, reference, size, move |env| {
+        let locals = locals.as_deref();
+        let grammar = wasm.read(|wasm| grammar::build(wasm, &name, &scm, locals, &cache_dir))?;
         Ok(ResourceArc::new(grammar).encode(env))
     })
 }
@@ -278,6 +282,48 @@ fn named<'a>(env: Env<'a>, names: &[Term<'a>], found: &[Found]) -> Vec<Term<'a>>
 #[rustler::nif]
 fn work(parsed: ResourceArc<Parsed>) -> usize {
     parsed.work
+}
+
+/// A tree's locals over `ranges` (the whole text for `None`), in the order they start:
+/// `{from, to, :definition}`, or `{from, to, {def_from, def_to}}` for a reference that resolved.
+/// `nil` for a tree whose grammar has no locals. Only a table already worked out is read: no
+/// query, no clock.
+#[rustler::nif(name = "locals_nif")]
+fn locals<'a>(env: Env<'a>, parsed: ResourceArc<Parsed>, ranges: Ranges) -> Term<'a> {
+    let Some(table) = &parsed.locals else {
+        return rustler::types::atom::nil().encode(env);
+    };
+    let over = |entry: &locals::Entry| match &ranges {
+        None => true,
+        Some(ranges) => ranges
+            .iter()
+            .any(|&(from, to)| entry.start < to && entry.end > from),
+    };
+    let each = table
+        .entries
+        .iter()
+        .filter(|entry| over(entry))
+        .map(|entry| {
+            let what = match entry.local {
+                locals::Local::Definition => atoms::definition().encode(env),
+                locals::Local::Reference(place) => {
+                    let definition = &table.entries[place];
+                    (definition.start, definition.end).encode(env)
+                }
+            };
+            (entry.start, entry.end, what).encode(env)
+        });
+    each.collect::<Vec<_>>().encode(env)
+}
+
+/// How many definitions `spans` has looked up in this tree so far: each once in its life.
+#[rustler::nif]
+fn looked_up(parsed: ResourceArc<Parsed>) -> usize {
+    parsed
+        .known
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
 }
 
 #[rustler::nif(name = "error_nif")]

@@ -743,4 +743,265 @@ defmodule TreeSitterWasmTest do
       end
     end
   end
+
+  describe "locals" do
+    # JSON as a language with names, for tree-sitter's locals (geex's ADR-0061): an object is a scope,
+    # an array one that doesn't take in the names around it, a pair's key defines it, with the pair's
+    # value as the definition's value, and every string refers to the name it spells.
+    @locals """
+    (object) @local.scope
+    ((array) @local.scope (#set! local.scope-inherits false))
+    (pair key: (string) @local.definition value: (_) @local.definition-value)
+    (string) @local.reference
+    """
+
+    # Every string is a `string`, and `special` too unless it is a local; a key is a `property`.
+    @highlights """
+    (string) @string
+    ((string) @special (#is-not? local))
+    (pair key: (string) @property)
+    """
+
+    defp local!(highlights \\ @highlights, locals \\ @locals) do
+      assert {:ok, g} = TreeSitterWasm.load_grammar(@wasm, "json", highlights, locals: locals)
+      g
+    end
+
+    defp locals!(text, g \\ local!()), do: TreeSitterWasm.locals(parse!(g, text))
+
+    # What each capture over the bytes of `text` that spell `word` is, at its `nth` place.
+    defp at(spans, text, word, nth \\ 0) do
+      {from, _} = text |> :binary.matches(word) |> Enum.at(nth)
+      for {^from, _, name} <- spans, do: name
+    end
+
+    test "a reference takes its definition's captures, and a local loses those marked is-not? local" do
+      text = ~s({"a": 1, "x": "a", "y": "b"})
+      spans = spans!(parse!(local!(), text))
+
+      assert locals!(text) == [
+               {1, 4, :definition},
+               {9, 12, :definition},
+               {14, 17, {1, 4}},
+               {19, 22, :definition}
+             ]
+
+      assert at(spans, text, ~s("a")) == ["string", "property"]
+      assert at(spans, text, ~s("a"), 1) == ["string", "property"]
+      # Resolved to nothing: no local, so it keeps what it has, the marked pattern too.
+      assert at(spans, text, ~s("b")) == ["string", "special"]
+    end
+
+    test "a definition counts once it is seen, and of two in a scope the later" do
+      assert locals!(~s({"x": "a", "a": 0})) == [{1, 4, :definition}, {11, 14, :definition}]
+
+      assert locals!(~s({"a": 0, "a": 1, "x": "a"})) ==
+               [
+                 {1, 4, :definition},
+                 {9, 12, :definition},
+                 {17, 20, :definition},
+                 {22, 25, {9, 12}}
+               ]
+    end
+
+    test "a reference that starts before the end of a definition's value is passed over" do
+      # `"a": "a"`: the value is the reference itself, as in `x = x + 1`.
+      assert locals!(~s({"a": "a"})) == [{1, 4, :definition}]
+      # So the one around it is found.
+      assert {20, 23, {1, 4}} in locals!(~s({"a": 0, "b": {"a": "a"}}))
+    end
+
+    test "the search goes out scope by scope, and stops after one that doesn't inherit" do
+      # In the object inside first, then the one around it.
+      assert {_, _, {1, 4}} = List.last(locals!(~s({"a": 0, "b": {"c": "a"}})))
+      assert {_, _, {15, 18}} = List.last(locals!(~s({"a": 0, "b": {"a": 1, "c": "a"}})))
+      assert locals!(~s({"a": 0, "l": ["a"]})) == [{1, 4, :definition}, {9, 12, :definition}]
+
+      # Set with no value, it inherits, as upstream has it.
+      inherits = String.replace(@locals, "local.scope-inherits false", "local.scope-inherits")
+      assert {15, 18, {1, 4}} in locals!(~s({"a": 0, "l": ["a"]}), local!(@highlights, inherits))
+    end
+
+    test "a scope is left once a capture starts past the byte after its last" do
+      # A text of two values: an object, and a string right after it, then one after a blank.
+      assert {7, 10, {1, 4}} in locals!(~s({"a":0}"a"))
+      assert locals!(~s({"a":0} "a")) == [{1, 4, :definition}]
+    end
+
+    test "at one byte, the earlier pattern comes first" do
+      # A pair as a scope, before or after the pattern that defines its key at the same byte.
+      text = ~s({"a": 0, "b": "a"})
+      first = "(pair) @local.scope\n" <> @locals
+      last = @locals <> "(pair) @local.scope\n"
+
+      refute Enum.any?(locals!(text, local!(@highlights, first)), &match?({14, 17, _}, &1))
+      assert {14, 17, {1, 4}} in locals!(text, local!(@highlights, last))
+    end
+
+    test "a node that is a definition and a reference is a definition" do
+      # Every key is a string, so a reference too; the key "a" after the first is a definition.
+      assert locals!(~s({"a": 0, "a": "z"})) == [{1, 4, :definition}, {9, 12, :definition}]
+    end
+
+    test "a name that isn't UTF-8 defines nothing and refers to nothing" do
+      text = "{\"" <> <<0xFF>> <> "\": 0, \"x\": \"" <> <<0xFF>> <> "\"}"
+      assert locals!(text) == [{9, 12, :definition}]
+    end
+
+    test "a definition with no capture makes its references no locals" do
+      # The key's only capture is the marked one, which a local doesn't have: it has no highlight.
+      highlights = "((string) @special (#is-not? local))\n"
+      text = ~s({"a": 0, "x": "a"})
+      spans = spans!(parse!(local!(highlights), text))
+
+      assert {14, 17, {1, 4}} in locals!(text, local!(highlights))
+      assert at(spans, text, ~s("a")) == []
+      assert at(spans, text, ~s("a"), 1) == ["special"]
+    end
+
+    test "a reference with no capture of its own isn't given its definition's" do
+      text = ~s({"a": 0, "x": "a"})
+      spans = spans!(parse!(local!("(pair key: (string) @property)\n"), text))
+      assert at(spans, text, ~s("a"), 1) == []
+    end
+
+    test "a positive is? local is no mark" do
+      text = ~s({"a": 0, "x": "a", "y": "b"})
+      spans = spans!(parse!(local!("((string) @is (#is? local))\n"), text))
+
+      assert for(name <- ["a", "x", "y", "b"], do: at(spans, text, ~s("#{name}"))) ==
+               List.duplicate(["is"], 4)
+    end
+
+    test "a reference's captures come in its definition's patterns' order" do
+      # Two names as particular as each other: the later pattern's is the last.
+      highlights = "(pair key: (string) @b)\n(string) @a\n"
+      text = ~s({"a": 0, "x": "a"})
+      spans = spans!(parse!(local!(highlights), text))
+      assert at(spans, text, ~s("a")) == ["b", "a"]
+      assert at(spans, text, ~s("a"), 1) == ["b", "a"]
+    end
+
+    test "a grammar with no locals has none, and is highlighted as before" do
+      text = ~s({"a": 0, "x": "a"})
+      plain = grammar!(@highlights)
+      tree = parse!(plain, text)
+
+      assert TreeSitterWasm.locals(tree) == nil
+      assert at(spans!(tree), text, ~s("a"), 1) == ["string", "special"]
+      assert TreeSitterWasm.looked_up(tree) == 0
+    end
+
+    test "a locals query the grammar doesn't take is an error" do
+      assert {:error, "locals: " <> _} =
+               TreeSitterWasm.load_grammar(@wasm, "json", @highlights,
+                 locals: "(no_such_node) @x"
+               )
+    end
+
+    test "are over the bytes asked about" do
+      text = ~s({"a": 0, "x": "a", "y": "a"})
+      tree = parse!(local!(), text)
+      assert TreeSitterWasm.locals(tree, [{14, 18}]) == [{14, 17, {1, 4}}]
+
+      assert TreeSitterWasm.locals(tree, [{0, 2}, {24, 27}]) == [
+               {1, 4, :definition},
+               {24, 27, {1, 4}}
+             ]
+    end
+
+    test "after an edit far above, they are those of the text read from nothing" do
+      g = local!()
+      far = Enum.map_join(1..500, ", ", &~s("k#{&1}": "v"))
+      text = ~s({) <> far <> ~s(, "x": "a"})
+      edited = ~s({"a": 0, ) <> far <> ~s(, "x": "a"})
+
+      before = parse!(g, text)
+      refute Enum.any?(TreeSitterWasm.locals(before), &match?({_, _, {_, _}}, &1))
+      after_edit = parse!(g, edited, after: before)
+      fresh = parse!(g, edited)
+
+      assert TreeSitterWasm.locals(after_edit) == TreeSitterWasm.locals(fresh)
+      assert spans!(after_edit) == spans!(fresh)
+      assert List.last(TreeSitterWasm.locals(fresh)) |> elem(2) == {1, 4}
+      # And taking the definition away again.
+      assert TreeSitterWasm.locals(parse!(g, text, after: fresh)) == TreeSitterWasm.locals(before)
+    end
+
+    test "a definition is looked up once in the tree's life" do
+      text =
+        "{" <>
+          Enum.map_join(0..99, ", ", &~s("a#{&1}": 0)) <>
+          ~s(, "x": [) <>
+          Enum.map_join(0..99, ", ", &~s("a#{&1}")) <> "]}"
+
+      # The array doesn't inherit: make it an object's values instead.
+      text = String.replace(text, ~s("x": [), ~s("x": {"y": [)) |> String.replace("]}", "]}}")
+      inherits = String.replace(@locals, "local.scope-inherits false", "local.scope-inherits")
+      tree = parse!(local!(@highlights, inherits), text)
+      {at, _} = :binary.match(text, ~s("y"))
+
+      assert TreeSitterWasm.looked_up(tree) == 0
+      first = spans!(tree, [{at, byte_size(text)}])
+      assert TreeSitterWasm.looked_up(tree) == 100
+      assert spans!(tree, [{at, byte_size(text)}]) == first
+      assert spans!(tree) |> length() > 0
+      assert TreeSitterWasm.looked_up(tree) == 100
+    end
+
+    test "two calls on one tree at once give what one alone gives" do
+      inherits = String.replace(@locals, "local.scope-inherits false", "local.scope-inherits")
+      g = local!(@highlights, inherits)
+
+      text =
+        "{" <>
+          Enum.map_join(0..2_999, ", ", &~s("a#{&1}": 0)) <>
+          ~s(, "x": [) <>
+          Enum.map_join(0..2_999, ", ", &~s("a#{&1}")) <> "]}"
+
+      alone = spans!(parse!(g, text))
+
+      tree = parse!(g, text)
+      {small, _} = :binary.match(text, ~s("x"))
+
+      calls = [
+        fn -> TreeSitterWasm.spans(tree) end,
+        fn -> TreeSitterWasm.spans(tree, [{small, small + 40}]) end
+      ]
+
+      [{:ok, big}, {:ok, _small}] =
+        calls |> Enum.map(&Task.async/1) |> Enum.map(&Task.await(&1, 60_000))
+
+      assert big == alone
+      assert TreeSitterWasm.looked_up(tree) == 3_000
+    end
+
+    # A walk that takes long: every string, against thousands of patterns.
+    defp slow!(n) do
+      many =
+        Enum.map_join(
+          1..n,
+          "\n",
+          &~s|((string) @local.reference (#eq? @local.reference "\\"n#{&1}\\""))|
+        )
+
+      local!(@highlights, @locals <> many)
+    end
+
+    test "a small text whose walk doesn't fit the millisecond it is tried in is walked on a thread" do
+      g = slow!(3_000)
+      text = ~s({"a": 0, "x": [) <> Enum.map_join(1..60, ", ", fn _ -> ~s("a") end) <> "]}"
+      assert byte_size(text) < 2_048
+
+      assert answers(fn -> assert {:ok, _} = TreeSitterWasm.parse(g, text) end) == 1
+      assert length(TreeSitterWasm.locals(parse!(g, text))) == 2
+    end
+
+    test "a parse whose locals don't fit its limit is a timeout, never a tree without them" do
+      g = slow!(3_000)
+      text = rows(5_000)
+      assert {:ok, _} = TreeSitterWasm.parse(grammar!(@highlights), text, timeout_ms: 300)
+      assert {:error, :timeout} = TreeSitterWasm.parse(g, text, timeout_ms: 300)
+    end
+  end
 end

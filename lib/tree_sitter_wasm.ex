@@ -37,6 +37,14 @@ defmodule TreeSitterWasm do
 
   A grammar parses one text at a time, so the others wait for it, however long that is, unless
   they are told not to (`parse/3`'s `:wait_ms`).
+
+  ## Locals
+
+  A grammar loaded with its `locals.scm` (`load_grammar/4`'s `:locals`) knows which names in a text
+  are local: a tree's locals are worked out when it is parsed, as tree-sitter's own highlighter
+  works them out, and `spans/3` leaves out, for a local, the captures of a pattern marked
+  `#is-not? local`, and gives a reference the captures of its definition. `locals/2` says what
+  they are.
   """
   use Rustler, otp_app: :tree_sitter_wasm, crate: "tree_sitter_wasm"
 
@@ -55,6 +63,13 @@ defmodule TreeSitterWasm do
   @typedoc "Bytes of a text, `{from, to}`, without the one at `to`."
   @type range :: {non_neg_integer(), non_neg_integer()}
 
+  @typedoc """
+  A local name in a tree (`locals/2`): a definition, or a reference with the bytes of the
+  definition it resolved to.
+  """
+  @type local ::
+          {non_neg_integer(), non_neg_integer(), :definition | range()}
+
   # The default limit. Generous: it only guards against pathological input.
   @default_timeout_ms 5_000
 
@@ -71,9 +86,13 @@ defmodule TreeSitterWasm do
     same `.wasm` (in this VM or a later one) skips compiling it: for a 1.4 MB grammar, about
     150 ms becomes a few. A directory that can't be created or used means no cache, never an
     error. Entries are keyed on wasmtime's version, so an upgraded NIF compiles afresh.
+  * `:locals` — the grammar's `locals.scm`. Its captures are tree-sitter's: `local.scope` (with
+    `#set! local.scope-inherits false` for one that doesn't take in the names around it),
+    `local.definition`, `local.definition-value` and `local.reference`. Each tree parsed with the
+    grammar then has its locals, and `spans/3` gives each capture what they make it.
 
   Returns `{:ok, grammar}`, or `{:error, message}`, what the engine has against it (malformed
-  bytes are rejected, never crash the VM).
+  bytes are rejected, never crash the VM; a query it won't take, the locals' too, is an error).
   """
   @spec load_grammar(binary(), String.t(), String.t(), keyword()) ::
           {:ok, grammar()} | {:error, :system_limit | String.t()}
@@ -84,7 +103,8 @@ defmodule TreeSitterWasm do
         dir -> Path.expand(dir)
       end
 
-    answer(&load_grammar_nif(&1, grammar_wasm, grammar_name, highlights_scm, cache_dir))
+    queries = {highlights_scm, Keyword.get(opts, :locals)}
+    answer(&load_grammar_nif(&1, grammar_wasm, grammar_name, queries, cache_dir))
   end
 
   @doc """
@@ -111,7 +131,9 @@ defmodule TreeSitterWasm do
     for one language's parts of a text in another. Two that touch are read as one. Every span
     keeps its place in `source`.
   * `:timeout_ms` — the limit (#{@default_timeout_ms}), from when it has the grammar's parser,
-    which parses one text at a time.
+    which parses one text at a time. With a grammar that has locals, they are worked out within it
+    too, after the parse, for the whole text: if they don't fit, the parse is `{:error, :timeout}`,
+    never a tree without them.
   * `:wait_ms` — how long to wait for that (`:infinity`). With 0 it takes the parser only if no
     other text has it.
 
@@ -145,6 +167,14 @@ defmodule TreeSitterWasm do
   A pattern can be so loose that what it finds depends on where the search starts: two wildcards
   side by side, `((_) @a (_) @b)`, can miss a match that begins before the ranges.
 
+  With locals (`load_grammar/4`'s `:locals`), as tree-sitter's highlighter has it:
+
+  * a local (a definition, or a reference to a definition that has a capture) has none of the
+    patterns marked `#is-not? local`;
+  * a reference that resolved has, instead of its own captures, those on its definition's node
+    (without the marked ones), over its own bytes, each in its pattern's place. A definition is
+    looked up once in the tree's life, by the first call that needs it (`looked_up/1`).
+
   Returns `{:ok, spans}`, `{:error, :timeout}` past `timeout_ms`, or `{:error, message}` for
   ranges out of order.
   """
@@ -169,6 +199,25 @@ defmodule TreeSitterWasm do
     ranges = if ranges != :all, do: ranges
     answer(&matches_nif(&1, tree, query, ranges, timeout_ms))
   end
+
+  @doc """
+  The tree's locals over the bytes `ranges` (as `spans/3` takes them), in the order they start:
+  `{from, to, :definition}`, or `{from, to, {def_from, def_to}}` for a reference that resolved to
+  the definition at those bytes. A reference that resolved to nothing isn't there. `nil` for a
+  tree whose grammar has no locals.
+
+  The table is the tree's, worked out when it was parsed: this only reads it.
+  """
+  @spec locals(tree(), [range()] | :all) :: [local()] | nil
+  def locals(tree, ranges \\ :all), do: locals_nif(tree, if(ranges != :all, do: ranges))
+
+  @doc """
+  How many definitions `spans/3` has looked up in the tree so far, to give a reference its
+  definition's captures: each once in the tree's life, whatever the calls. A test can hold a
+  frame's work to it.
+  """
+  @spec looked_up(tree()) :: non_neg_integer()
+  def looked_up(_tree), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   How much parsing made the tree: how often the parser asked whether to go on, which it does
@@ -212,8 +261,10 @@ defmodule TreeSitterWasm do
     end
   end
 
-  defp load_grammar_nif(_reference, _grammar_wasm, _grammar_name, _highlights_scm, _cache_dir),
+  defp load_grammar_nif(_reference, _grammar_wasm, _grammar_name, _queries, _cache_dir),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  defp locals_nif(_tree, _ranges), do: :erlang.nif_error(:nif_not_loaded)
 
   defp load_query_nif(_reference, _grammar, _scm), do: :erlang.nif_error(:nif_not_loaded)
 

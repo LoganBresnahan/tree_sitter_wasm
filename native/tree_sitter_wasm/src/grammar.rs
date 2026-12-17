@@ -1,4 +1,4 @@
-//! A compiled grammar: its language, its query, and the one parser that runs it.
+//! A compiled grammar: its language, its queries, and the one parser that runs it.
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -10,12 +10,17 @@ use wasmtime::{Cache, CacheConfig, Config};
 
 use crate::Until;
 
-/// A compiled, reusable grammar. The query and the language are read by any number of callers at
+/// A compiled, reusable grammar. The queries and the language are read by any number of callers at
 /// once. Parsing changes the parser, so one call has it at a time and the others wait for it,
 /// each on its own thread and for as long as it was told to (`parser`).
 pub struct Grammar {
     pub language: Language,
+    /// The highlights.
     pub query: Query,
+    /// For each of its patterns, whether it is marked `#is-not? local`: left out for a local.
+    pub not_local: Vec<bool>,
+    /// The grammar's `locals.scm`, if it was loaded with one.
+    pub locals: Option<Locals>,
     // `None` while a parse has it.
     parser: Mutex<Option<Parser>>,
     back: Condvar,
@@ -122,7 +127,66 @@ fn cached_engine(cache_dir: &str) -> Option<Engine> {
     Engine::new(&config).ok()
 }
 
-pub fn build(grammar: &[u8], name: &str, scm: &str, cache_dir: &str) -> Result<Grammar, String> {
+/// A grammar's locals query (geex's ADR-0061): its captures' places among the query's names, and for
+/// each pattern whether a scope it captures takes in the names of the scopes around it.
+pub struct Locals {
+    pub query: Query,
+    pub scope: Option<u32>,
+    pub definition: Option<u32>,
+    pub value: Option<u32>,
+    pub reference: Option<u32>,
+    pub inherits: Vec<bool>,
+}
+
+impl Locals {
+    fn new(language: &Language, scm: &str) -> Result<Self, String> {
+        let query = Query::new(language, scm).map_err(|e| format!("locals: {e:?}"))?;
+        let place = |name: &str| query.capture_index_for_name(name);
+
+        // As tree-sitter-highlight has it: a scope inherits unless its pattern sets
+        // `local.scope-inherits` to something other than `true`; set with no value, it inherits.
+        let inherits = (0..query.pattern_count())
+            .map(|pattern| {
+                query
+                    .property_settings(pattern)
+                    .iter()
+                    .rev()
+                    .find(|setting| &*setting.key == "local.scope-inherits")
+                    .is_none_or(|setting| setting.value.as_deref().is_none_or(|v| v == "true"))
+            })
+            .collect();
+
+        Ok(Locals {
+            scope: place("local.scope"),
+            definition: place("local.definition"),
+            value: place("local.definition-value"),
+            reference: place("local.reference"),
+            inherits,
+            query,
+        })
+    }
+}
+
+/// Which of `query`'s patterns are marked `#is-not? local`. A positive `#is? local` is no mark
+/// (tree-sitter-highlight ignores it too).
+fn not_local(query: &Query) -> Vec<bool> {
+    (0..query.pattern_count())
+        .map(|pattern| {
+            query
+                .property_predicates(pattern)
+                .iter()
+                .any(|(property, is)| !*is && &*property.key == "local")
+        })
+        .collect()
+}
+
+pub fn build(
+    grammar: &[u8],
+    name: &str,
+    scm: &str,
+    locals: Option<&str>,
+    cache_dir: &str,
+) -> Result<Grammar, String> {
     // The binding makes a C string of it, and panics where it can't.
     if name.contains('\0') {
         return Err(format!(
@@ -145,8 +209,11 @@ pub fn build(grammar: &[u8], name: &str, scm: &str, cache_dir: &str) -> Result<G
         .map_err(|e| format!("set_language: {e:?}"))?;
 
     let query = query(&language, scm)?;
+    let locals = locals.map(|scm| Locals::new(&language, scm)).transpose()?;
 
     Ok(Grammar {
+        not_local: not_local(&query),
+        locals,
         language,
         query,
         parser: Mutex::new(Some(parser)),
